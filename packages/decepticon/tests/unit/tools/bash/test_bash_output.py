@@ -148,6 +148,55 @@ def test_bash_uses_engagement_workspace_from_environment(monkeypatch):
     assert result == "ok"
 
 
+def test_admitted_openshell_bash_uses_sandbox_root_while_host_scope_stays_checked(monkeypatch):
+    import decepticon.backends.factory as factory
+
+    sandbox = _fake_sandbox()
+    sandbox.execute_tmux_async = AsyncMock(return_value="ok")
+    monkeypatch.setattr(factory, "is_openshell_sandbox", lambda candidate: candidate is sandbox)
+    set_sandbox(sandbox)
+
+    result = asyncio.run(
+        bash.ainvoke(
+            {"command": "pwd", "description": "Print working directory"},
+            config={"configurable": {"workspace_path": "/workspace/q2-badi2"}},
+        )
+    )
+
+    assert result == "ok"
+    sandbox.execute_tmux_async.assert_called_once_with(
+        command="pwd",
+        session="main",
+        timeout=120,
+        is_input=False,
+    )
+
+
+def test_admitted_openshell_large_output_offloads_to_sandbox_root_scratch(monkeypatch):
+    import decepticon.backends.factory as factory
+
+    output = "x" * 15_001
+    sandbox = _fake_sandbox()
+    sandbox.execute = MagicMock()
+    sandbox.execute_tmux_async = AsyncMock(return_value=output)
+    sandbox.upload_files = MagicMock(
+        side_effect=lambda files: [FileUploadResponse(path=files[0][0])]
+    )
+    monkeypatch.setattr(factory, "is_openshell_sandbox", lambda candidate: candidate is sandbox)
+    set_sandbox(sandbox)
+
+    result = asyncio.run(
+        bash.ainvoke(
+            {"command": "big", "description": "Produce large output"},
+            config={"configurable": {"workspace_path": "/workspace/q2-badi2"}},
+        )
+    )
+
+    uploaded = sandbox.upload_files.call_args[0][0][0][0]
+    assert uploaded.startswith("/workspace/.scratch/")
+    assert uploaded in result
+
+
 def test_large_output_without_engagement_workspace_does_not_create_root_scratch():
     sandbox = _fake_sandbox()
     sandbox.execute = MagicMock()

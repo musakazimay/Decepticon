@@ -519,6 +519,12 @@ mod tests {
         )
         .expect("explicitly scoped benign browser target");
         let path = fixture.path().to_str().expect("UTF-8 workspace path");
+        let fixture_id = fixture
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("UTF-8 fixture name");
+        let logical_workspace = format!("/workspace/{fixture_id}");
         let options = PolicyOptions::from_values(&HashMap::from([(
             "DECEPTICON_OSINT_EGRESS_HOSTS".into(),
             String::new(),
@@ -537,12 +543,14 @@ mod tests {
                 options,
             )?);
             let host_path = path.to_owned();
+            let expected_workspace = logical_workspace.clone();
             let resolved: ClientResolver = Arc::new(move |workspace| {
                 let resolver = resolver.clone();
                 let host_path = host_path.clone();
+                let expected_workspace = expected_workspace.clone();
                 Box::pin(async move {
-                    if workspace != SANDBOX_WORKSPACE {
-                        return Err("unexpected sandbox workspace".into());
+                    if workspace != expected_workspace {
+                        return Err(format!("unexpected logical workspace: {workspace}"));
                     }
                     Ok(resolver.resolve(&host_path).await?.daemon.clone())
                 })
@@ -557,7 +565,7 @@ mod tests {
                     action,
                     "obscura",
                     args.as_object().expect("browser arguments").clone(),
-                    &json!({"workspace_path":SANDBOX_WORKSPACE}),
+                    &json!({"workspace_path":logical_workspace}),
                     false,
                 )?;
                 let output = call.execute(&resolved).await;
@@ -728,6 +736,45 @@ mod tests {
         assert_eq!(
             request,
             json!({"action":"screenshot","args":{"width":1200}})
+        );
+    }
+
+    #[tokio::test]
+    async fn admitted_browser_resolves_host_workspace_but_runs_runner_at_sandbox_root() {
+        let fake = Arc::new(FakeSession {
+            response: json!({
+                "output":"{\"action\":\"back\",\"provider\":\"obscura\",\"ok\":true,\"text\":\"previous page\"}",
+                "exit_code":0,"truncated":false
+            }),
+            calls: Mutex::new(Vec::new()),
+        });
+        let client = Arc::new(SandboxDaemonClient::with_request_transport(fake.clone()));
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let seen = requested.clone();
+        let resolver: ClientResolver = Arc::new(move |workspace| {
+            seen.lock().expect("requested").push(workspace);
+            let client = client.clone();
+            Box::pin(async move { Ok(client) })
+        });
+        let call = BrowserCall::parse(
+            "back",
+            "obscura",
+            Map::new(),
+            &json!({"workspace_path":"/workspace/q2-badi2"}),
+            false,
+        )
+        .expect("browser call");
+        assert_eq!(call.workspace, "/workspace/q2-badi2");
+        assert!(call.execute(&resolver).await.starts_with("[browser back via obscura] OK"));
+        assert_eq!(
+            requested.lock().expect("requested").as_slice(),
+            ["/workspace/q2-badi2"]
+        );
+        let calls = fake.calls.lock().expect("calls");
+        let command = calls[0].1["command"].as_str().expect("command");
+        assert!(
+            command.contains("--workspace /workspace --provider obscura"),
+            "{command}"
         );
     }
 

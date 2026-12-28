@@ -433,7 +433,7 @@ fn emit_finding_telemetry(state: &Value, outcome: &VerificationOutcome) {
     });
 }
 
-fn tool_with_resolver(client: ClientResolver, exact_work_root: bool) -> ToolRef {
+fn tool_with_resolver(client: ClientResolver, exact_work_root: bool, admitted: bool) -> ToolRef {
     tool_fn(
         "validate_workspace_finding",
         "Run a PoC and a mandatory baseline control in the admitted sandbox. A finding validates only when both commands complete with matching, distinct signals.",
@@ -452,13 +452,20 @@ fn tool_with_resolver(client: ClientResolver, exact_work_root: bool) -> ToolRef 
                     Err(error) => error,
                     Ok(request) => match workspace(&runtime.state, exact_work_root) {
                         Err(error) => json!({"error":error}),
-                        Ok(workspace) => match client(workspace.clone()).await {
-                            Err(error) => json!({"error":format!("sandbox unavailable: {error}")}),
-                            Ok(client) => {
-                                let outcome = verify(client, &workspace, request).await;
-                                emit_finding_telemetry(&runtime.state, &outcome);
-                                serde_json::to_value(outcome)
-                                    .map_err(|error| Fail::Py("RuntimeError", error.to_string()))?
+                        Ok(workspace) => {
+                            let sandbox_workspace = if admitted {
+                                crate::workspace::SANDBOX_WORKSPACE.to_owned()
+                            } else {
+                                workspace.clone()
+                            };
+                            match client(workspace).await {
+                                Err(error) => json!({"error":format!("sandbox unavailable: {error}")}),
+                                Ok(client) => {
+                                    let outcome = verify(client, &sandbox_workspace, request).await;
+                                    emit_finding_telemetry(&runtime.state, &outcome);
+                                    serde_json::to_value(outcome)
+                                        .map_err(|error| Fail::Py("RuntimeError", error.to_string()))?
+                                }
                             }
                         },
                     },
@@ -476,7 +483,7 @@ pub fn admitted_tool(resolver: Arc<LocalBindingResolver>) -> ToolRef {
         let resolver = resolver.clone();
         Box::pin(async move { Ok(resolver.resolve(&workspace).await?.daemon.clone()) })
     });
-    tool_with_resolver(client, false)
+    tool_with_resolver(client, false, true)
 }
 
 pub(crate) fn work_verification_tool(scope: WorkGraphScope) -> ToolRef {
@@ -484,7 +491,7 @@ pub(crate) fn work_verification_tool(scope: WorkGraphScope) -> ToolRef {
         let scope = scope.clone();
         Box::pin(async move { scope.daemon_for_workspace(&workspace) })
     });
-    tool_with_resolver(client, true)
+    tool_with_resolver(client, true, false)
 }
 
 #[cfg(test)]

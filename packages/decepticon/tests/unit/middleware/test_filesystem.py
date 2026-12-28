@@ -109,6 +109,48 @@ class RecordingBackend(BackendProtocol):
         return [FileDownloadResponse(path=p, content=b"image") for p in paths]
 
 
+def test_admitted_openshell_scope_uses_sandbox_root_and_keeps_host_validation(monkeypatch) -> None:
+    import decepticon.backends.factory as factory
+
+    backend = RecordingBackend()
+    monkeypatch.setattr(factory, "is_openshell_sandbox", lambda candidate: candidate is backend)
+
+    scoped = EngagementFilesystemBackend(backend, "/workspace/q2-badi2")
+
+    assert scoped._root == "/workspace"
+    result = scoped.read("/workspace/plan/roe.json")
+    assert result.file_data == {
+        "content": "read:/workspace/plan/roe.json",
+        "encoding": "utf-8",
+    }
+    assert backend.calls[-1] == ("read", ("/workspace/plan/roe.json", 0, 2000))
+    assert scoped.write("/workspace/plan/roe.json", "{}").error is not None
+    assert scoped._virtual("/workspace/exploit/e01.txt") == "/workspace/exploit/e01.txt"
+
+    # An invalid or missing host workspace still fails closed.
+    unbound = EngagementFilesystemBackend(backend, None)
+    assert unbound._root is None
+    assert unbound.read("/workspace/plan/roe.json").error
+    traversal = EngagementFilesystemBackend(backend, "/workspace/../other")
+    assert traversal._root is None
+
+    plan_only = EngagementFilesystemBackend(backend, "/workspace/q2-badi2", plan_only=True)
+    assert plan_only.read("/workspace/plan/roe.json").error is None
+    assert plan_only.read("/workspace/exploit/e01.txt").error
+
+
+def test_admitted_openshell_composite_default_uses_sandbox_root(monkeypatch) -> None:
+    import decepticon.backends.factory as factory
+
+    default = RecordingBackend()
+    monkeypatch.setattr(factory, "is_openshell_sandbox", lambda candidate: candidate is default)
+    composite = CompositeBackend(default=default, routes={"/skills/": RecordingBackend()})
+
+    scoped = EngagementFilesystemBackend(composite, "/workspace/q2-badi2")
+
+    assert scoped._root == "/workspace"
+
+
 def test_maps_virtual_workspace_paths_to_engagement_root() -> None:
     backend = RecordingBackend()
     scoped = EngagementFilesystemBackend(backend, "/workspace/test")

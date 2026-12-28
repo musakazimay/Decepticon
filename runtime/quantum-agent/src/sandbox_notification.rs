@@ -81,6 +81,7 @@ impl DeliveryRegistry {
 pub struct SandboxNotificationMiddleware {
     resolve: ClientResolver,
     registry: Mutex<DeliveryRegistry>,
+    admitted: bool,
 }
 
 impl SandboxNotificationMiddleware {
@@ -92,13 +93,18 @@ impl SandboxNotificationMiddleware {
                 Ok((binding.source.sandbox_name().into(), binding.daemon.clone()))
             })
         });
-        Self::with_resolver(resolve)
+        Self::with_resolver_mode(resolve, true)
     }
 
     fn with_resolver(resolve: ClientResolver) -> Self {
+        Self::with_resolver_mode(resolve, false)
+    }
+
+    fn with_resolver_mode(resolve: ClientResolver, admitted: bool) -> Self {
         Self {
             resolve,
             registry: Mutex::new(DeliveryRegistry::default()),
+            admitted,
         }
     }
 
@@ -106,6 +112,11 @@ impl SandboxNotificationMiddleware {
         let (binding_id, client) = (self.resolve)(workspace.into())
             .await
             .map_err(|error| Fail::Py("RuntimeError", error))?;
+        let sandbox_workspace = if self.admitted {
+            crate::workspace::SANDBOX_WORKSPACE
+        } else {
+            workspace
+        };
         // Serialize reads and deduplication per sandbox: reading a session
         // diff advances its cursor, while separate engagements can continue.
         let binding_state = self
@@ -114,16 +125,23 @@ impl SandboxNotificationMiddleware {
             .map_err(|_| sandbox_error("Sandbox notification registry lock failed".into()))?
             .state_for(&binding_id);
         let mut delivery = binding_state.lock().await;
-        let jobs = client.local_jobs(Some(workspace)).map_err(sandbox_error)?;
+        let jobs = client
+            .local_jobs(Some(sandbox_workspace))
+            .map_err(sandbox_error)?;
         for job in jobs.iter().filter(|job| job.status == "running") {
-            if let Err(error) = client.poll_completion(&job.session, Some(workspace)).await {
+            if let Err(error) = client
+                .poll_completion(&job.session, Some(sandbox_workspace))
+                .await
+            {
                 eprintln!(
                     "sandbox completion poll failed for {}: {error}",
                     job.session
                 );
             }
         }
-        let jobs = client.local_jobs(Some(workspace)).map_err(sandbox_error)?;
+        let jobs = client
+            .local_jobs(Some(sandbox_workspace))
+            .map_err(sandbox_error)?;
         let mut blocks = Vec::new();
         for job in jobs
             .into_iter()
@@ -136,7 +154,7 @@ impl SandboxNotificationMiddleware {
                 continue;
             }
             let diff = match client
-                .read_session_log_diff(&job.session, Some(workspace))
+                .read_session_log_diff(&job.session, Some(sandbox_workspace))
                 .await
             {
                 Ok(diff) => diff,
@@ -154,7 +172,7 @@ impl SandboxNotificationMiddleware {
                 }
             };
             let log_path = client
-                .session_log_path(&job.session, Some(workspace))
+                .session_log_path(&job.session, Some(sandbox_workspace))
                 .await
                 .ok();
             let output = format_output(&ANSI_ESCAPE.replace_all(&diff, ""), log_path.as_deref());
@@ -170,7 +188,7 @@ impl SandboxNotificationMiddleware {
                 "content": output,
             }));
             blocks.push(format_block(&job, &output, elapsed));
-            if let Err(error) = client.mark_consumed(&job.session, Some(workspace)) {
+            if let Err(error) = client.mark_consumed(&job.session, Some(sandbox_workspace)) {
                 eprintln!(
                     "sandbox completion consume failed for {}: {error}",
                     job.session
@@ -277,6 +295,7 @@ mod tests {
     struct FakeSession {
         diff_reads: AtomicUsize,
         generation: AtomicUsize,
+        workspace: &'static str,
     }
 
     impl SessionRequest for FakeSession {
@@ -295,7 +314,7 @@ mod tests {
                     "initial_markers": 0,
                     "started_at": if generation == 0 { 1.0 } else { 4.0 },
                     "completed_at": if generation == 0 { 3.5 } else { 5.0 },
-                    "workspace_path": "/workspace/eng", "status": "done",
+                    "workspace_path": self.workspace, "status": "done",
                     "exit_code": 0, "consumed": false
                 }})),
                 "/read_session_log_diff" => {
@@ -310,7 +329,9 @@ mod tests {
                         }}))
                     }
                 }
-                "/session_log_path" => Ok(json!({"path": "/workspace/eng/.sessions/scan.log"})),
+                "/session_log_path" => {
+                    Ok(json!({"path": format!("{}/.sessions/scan.log", self.workspace)}))
+                }
                 _ => Err(format!("unexpected route: {path}")),
             };
             Box::pin(async move { response })
@@ -334,6 +355,7 @@ mod tests {
         let fake = Arc::new(FakeSession {
             diff_reads: AtomicUsize::new(0),
             generation: AtomicUsize::new(0),
+            workspace: "/workspace/eng",
         });
         let client = Arc::new(SandboxDaemonClient::with_request_transport(fake.clone()));
         client
@@ -421,6 +443,64 @@ mod tests {
         assert!(reminders[3].is_empty());
         assert_eq!(reminders[4].len(), 1);
         assert!(reminders[4][0].contains("second result"));
+    }
+
+    #[tokio::test]
+    async fn admitted_delivery_resolves_host_and_reads_sandbox_root_jobs() {
+        let fake = Arc::new(FakeSession {
+            diff_reads: AtomicUsize::new(2),
+            generation: AtomicUsize::new(0),
+            workspace: "/workspace",
+        });
+        let client = Arc::new(SandboxDaemonClient::with_request_transport(fake.clone()));
+        client
+            .start_background("nmap example.test", "scan", Some("/workspace"))
+            .await
+            .expect("background job registered");
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let seen_ws = requested.clone();
+        let resolver_client = client.clone();
+        let resolve: ClientResolver = Arc::new(move |workspace| {
+            seen_ws.lock().expect("requested").push(workspace);
+            let client = resolver_client.clone();
+            Box::pin(async move { Ok(("sandbox-1".into(), client)) })
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let graph = build_agent(AgentBuild {
+            model: Arc::new(CaptureModel(seen.clone())),
+            role: "recon".into(),
+            system_prompt: "Test specialist".into(),
+            backend: Arc::new(StateBackend),
+            subagents: vec![],
+            tools: vec![],
+            model_info: ModelInfo::default(),
+            step_budget: None,
+            budget: None,
+            sandbox_notification: Some(Arc::new(SandboxNotificationMiddleware::with_resolver_mode(
+                resolve, true,
+            ))),
+            model_override: None,
+            run_controls: None,
+        })
+        .expect("graph");
+        Arc::new(graph)
+            .invoke(json!({
+                "messages": [{"role": "user", "content": "continue"}],
+                "workspace_path": "/workspace/q2-badi2"
+            }))
+            .await
+            .expect("admitted delivery invoke");
+        assert_eq!(
+            requested.lock().expect("requested").as_slice(),
+            ["/workspace/q2-badi2"]
+        );
+        assert_eq!(fake.diff_reads.load(Ordering::SeqCst), 3);
+        let calls = seen.lock().expect("capture lock");
+        let delivered = calls.iter().flatten().any(|message| {
+            let text = messages::content_text(message);
+            text.contains("Background sandbox sessions completed") && text.contains("probe result")
+        });
+        assert!(delivered, "admitted background completion was not delivered");
     }
 
     #[test]

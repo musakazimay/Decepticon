@@ -776,6 +776,7 @@ fn tool_with(
     resolver: Option<ClientResolver>,
     store: Arc<dyn GraphStore>,
     telemetry: Arc<dyn FindingTelemetry>,
+    admitted: bool,
 ) -> ToolRef {
     tool_fn(
         "validate_finding",
@@ -800,13 +801,18 @@ fn tool_with(
                     Some(resolver) => resolver(workspace.clone()).await.ok(),
                     None => None,
                 };
+                let sandbox_workspace = if admitted {
+                    crate::workspace::SANDBOX_WORKSPACE.to_owned()
+                } else {
+                    workspace
+                };
                 let text = run_tool(
                     args,
                     runtime.state.clone(),
                     sandbox,
                     store,
                     telemetry,
-                    workspace,
+                    sandbox_workspace,
                 )
                 .await?;
                 Ok::<_, Fail>(Value::String(text))
@@ -823,6 +829,7 @@ pub fn tool() -> ToolRef {
         None,
         Arc::new(Neo4jGraphStore::default()),
         Arc::new(SinkTelemetry),
+        false,
     )
 }
 
@@ -836,6 +843,7 @@ pub fn admitted_tool(resolver: Arc<LocalBindingResolver>) -> ToolRef {
         Some(client),
         Arc::new(Neo4jGraphStore::default()),
         Arc::new(SinkTelemetry),
+        true,
     )
 }
 

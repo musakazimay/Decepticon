@@ -175,6 +175,12 @@ log = logging.getLogger(__name__)
 
 
 _FALSY_ENV_VALUES = frozenset({"", "0", "false", "no", "off"})
+_SANDBOX_WORKSPACE = "/workspace"
+
+
+def _admitted_openshell() -> bool:
+    """Mirror the admitted OpenShell runtime gate used by the launcher/server."""
+    return bool(os.environ.get("DECEPTICON_OPENSHELL_ENDPOINT", "").strip())
 
 
 def _benchmark_mode_active() -> bool:
@@ -561,7 +567,10 @@ class EngagementContextMiddleware(AgentMiddleware):
 
         sections: list[str] = []
         if slug:
-            sections.append(_build_engagement_injection(slug, workspace))
+            # The agent-facing root is the admitted sandbox workspace; host
+            # deconfliction state stays keyed by the run's host workspace.
+            prompt_workspace = _SANDBOX_WORKSPACE if _admitted_openshell() else workspace
+            sections.append(_build_engagement_injection(slug, prompt_workspace))
             deconfliction = _load_deconfliction(workspace)
             if deconfliction is not None:
                 block = _build_deconfliction_injection(deconfliction)

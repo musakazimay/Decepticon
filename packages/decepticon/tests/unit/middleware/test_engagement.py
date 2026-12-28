@@ -478,6 +478,27 @@ def test_deconfliction_identifiers_appear_in_injection(
     assert text.index("Workspace slug:") < text.index("Deconfliction code: ECHO-9")
 
 
+def test_admitted_engagement_renders_sandbox_root_and_host_deconfliction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    middleware: EngagementContextMiddleware,
+) -> None:
+    monkeypatch.setenv("DECEPTICON_OPENSHELL_ENDPOINT", "openshell-gateway:18080")
+    _write_deconfliction(
+        tmp_path,
+        {"engagement_name": "blue-falcon", "deconfliction_code": "ECHO-9"},
+    )
+    req = _FakeRequest(
+        state={"engagement_name": "blue-falcon", "workspace_path": str(tmp_path)},
+    )
+    result = middleware._inject(req)
+    text = _flatten(result.system_message)
+
+    assert "Workspace root: /workspace\n" in text
+    assert f"Workspace root: {tmp_path}" not in text
+    assert "Deconfliction code: ECHO-9" in text
+
+
 def test_deconfliction_absent_degrades_cleanly(
     tmp_path: Path,
     middleware: EngagementContextMiddleware,

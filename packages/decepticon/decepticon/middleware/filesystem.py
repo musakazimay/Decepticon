@@ -99,14 +99,42 @@ def _normalize_engagement_workspace(workspace_path: str | None) -> str | None:
     return normalized if normalized == expected else None
 
 
+def _is_openshell_backend(backend: Any) -> bool:
+    """True when ``backend`` is (or routes its workspace to) an OpenShell sandbox.
+
+    Admitted OpenShell sandboxes own an ephemeral ``/workspace`` whose
+    ``plan/roe.json`` is materialized at the sandbox root, while the run's
+    ``workspace_path`` names the host-side engagement directory used for
+    admission and deconfliction. Non-OpenShell backends keep the shared-root
+    engagement mapping unchanged.
+    """
+    from deepagents.backends import CompositeBackend
+
+    from decepticon.backends.factory import is_openshell_sandbox
+
+    if isinstance(backend, CompositeBackend):
+        return _is_openshell_backend(backend.default)
+    return is_openshell_sandbox(backend)
+
+
 class EngagementFilesystemBackend(BackendProtocol):
-    """Map virtual /workspace paths to /workspace/<engagement> internally."""
+    """Map virtual /workspace paths to the engagement root internally.
+
+    For a non-OpenShell backend the root is the run's host engagement directory
+    (``/workspace/<engagement>`` in shared-root mode). For an admitted
+    OpenShell backend the sandbox-side root is always ``/workspace``; the host
+    workspace is still validated first so an invalid or unbound run fails
+    closed instead of reaching the shared sandbox root.
+    """
 
     def __init__(
         self, backend: BackendProtocol, workspace_path: str | None, *, plan_only: bool = False
     ) -> None:
         self._backend = backend
-        self._root = _normalize_engagement_workspace(workspace_path)
+        host_root = _normalize_engagement_workspace(workspace_path)
+        self._root = (
+            WORKSPACE if host_root is not None and _is_openshell_backend(backend) else host_root
+        )
         self._plan_only = plan_only
         # Engagement subdir under WORKSPACE is otherwise materialized lazily by
         # the first ``write`` — but the very first agent step is typically a

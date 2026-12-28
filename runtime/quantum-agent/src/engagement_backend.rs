@@ -18,6 +18,7 @@ pub struct EngagementBackend {
     plan_only: bool,
     uses_state: bool,
     development_state: bool,
+    scope_root: Option<String>,
 }
 
 pub type BackendResolver =
@@ -35,6 +36,7 @@ impl EngagementBackend {
             source: BackendSource::Fixed(inner),
             plan_only,
             development_state: false,
+            scope_root: None,
         }
     }
 
@@ -45,15 +47,28 @@ impl EngagementBackend {
             source: BackendSource::Fixed(inner),
             plan_only: false,
             development_state: true,
+            scope_root: None,
         }
     }
 
     pub fn with_resolver(resolver: BackendResolver, plan_only: bool, uses_state: bool) -> Self {
+        Self::with_resolver_scope(resolver, plan_only, uses_state, None)
+    }
+
+    /// The host `workspace_path` remains the run/binding identity, while an
+    /// admitted OpenShell sandbox exposes the engagement at `scope_root`.
+    pub(crate) fn with_resolver_scope(
+        resolver: BackendResolver,
+        plan_only: bool,
+        uses_state: bool,
+        scope_root: Option<String>,
+    ) -> Self {
         Self {
             source: BackendSource::PerRun(resolver),
             plan_only,
             uses_state,
             development_state: false,
+            scope_root,
         }
     }
 
@@ -65,11 +80,15 @@ impl EngagementBackend {
     }
 
     fn scope(&self, cx: &BackendCx) -> Result<WorkspaceScope, String> {
+        let workspace = workspace_from_run(cx);
         if self.development_state {
-            WorkspaceScope::development_state(workspace_from_run(cx)).map_err(str::to_string)
-        } else {
-            WorkspaceScope::new(workspace_from_run(cx), self.plan_only).map_err(str::to_string)
+            return WorkspaceScope::development_state(workspace).map_err(str::to_string);
         }
+        // Validate the trusted host workspace identity even when the sandbox
+        // serves the engagement at /workspace.
+        WorkspaceScope::new(workspace, self.plan_only).map_err(str::to_string)?;
+        let root = self.scope_root.as_deref().or(workspace);
+        WorkspaceScope::new(root, self.plan_only).map_err(str::to_string)
     }
 
     async fn scoped_backend(&self, cx: &BackendCx) -> Result<(WorkspaceScope, BackendRef), String> {
@@ -1165,6 +1184,70 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(approvals.join("decisions.jsonl")).expect("decision"),
             "operator decision\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn admitted_scope_serves_engagement_at_sandbox_workspace_root() {
+        let root = tempfile::tempdir().expect("root");
+        let roe = root.path().join("workspace/plan/roe.json");
+        std::fs::create_dir_all(roe.parent().expect("plan")).expect("plan directory");
+        std::fs::write(&roe, "{}\n").expect("roe");
+
+        let inner: BackendRef = Arc::new(FilesystemBackend::new(root.path(), true));
+        let resolver: BackendResolver = Arc::new(move |_| {
+            let inner = inner.clone();
+            Box::pin(async move { Ok(inner) })
+        });
+        let backend = EngagementBackend::with_resolver_scope(
+            resolver,
+            false,
+            false,
+            Some(crate::workspace::SANDBOX_WORKSPACE.into()),
+        );
+        let mut cx = BackendCx::new(&json!({"workspace_path": "/workspace/q2-badi2"}), None, None);
+
+        let read = backend
+            .read(&mut cx, "/workspace/plan/roe.json", 0, 2000)
+            .await
+            .unwrap();
+        assert_eq!(read.content.as_deref(), Some("{}\n"));
+        assert_eq!(
+            backend
+                .write(&mut cx, "/workspace/plan/roe.json", "changed")
+                .await
+                .error
+                .as_deref(),
+            Some(LOCKED_ROE_ERROR)
+        );
+        let listing = backend.ls(&mut cx, "/workspace/plan").await.unwrap();
+        assert!(
+            listing
+                .entries
+                .expect("entries")
+                .iter()
+                .any(|info| info.path == "/workspace/plan/roe.json")
+        );
+        assert_eq!(std::fs::read_to_string(&roe).unwrap(), "{}\n");
+
+        let mut invalid =
+            BackendCx::new(&json!({"workspace_path": "/workspace/../other"}), None, None);
+        assert!(
+            backend
+                .read(&mut invalid, "/workspace/plan/roe.json", 0, 2000)
+                .await
+                .unwrap()
+                .error
+                .is_some()
+        );
+        let mut missing = BackendCx::new(&json!({}), None, None);
+        assert!(
+            backend
+                .read(&mut missing, "/workspace/plan/roe.json", 0, 2000)
+                .await
+                .unwrap()
+                .error
+                .is_some()
         );
     }
 }

@@ -81,7 +81,13 @@ async def _invoke_sandbox_action(
     sandbox = get_sandbox(config)
     if sandbox is None:
         return None, f"[browser {action}] ERROR no_sandbox: no sandbox available"
-    workspace = _workspace_path_from_config(config)
+    from decepticon.backends.factory import is_openshell_sandbox
+
+    workspace = (
+        "/workspace"
+        if is_openshell_sandbox(sandbox)
+        else _workspace_path_from_config(config)
+    )
     encoded = base64.urlsafe_b64encode(request.to_json().encode()).decode()
     cmd = " ".join(
         [

@@ -3,6 +3,7 @@
 use quantum_agent_harness::backends::utils::validate_path;
 use sha2::{Digest, Sha256};
 
+pub const SANDBOX_WORKSPACE: &str = "/workspace";
 pub const NO_WORKSPACE_ERROR: &str = "No engagement workspace is set. Filesystem tools are scoped to the active engagement and cannot access the shared /workspace root.";
 pub const PLAN_ONLY_ERROR: &str = "Plan filesystem access is limited to /workspace/plan.";
 pub const LOCKED_ROE_ERROR: &str =

@@ -4,7 +4,11 @@ use std::sync::{Arc, Mutex};
 
 use crate::sandbox::client::SessionRequest;
 use crate::sandbox::transport::finish_openshell_session;
+use crate::{AgentBuild, build_agent};
 use neo4rs::query;
+use quantum_agent_harness::prelude::{
+    BackendRef, GenericFakeChatModel, ModelInfo, StateBackend, messages,
+};
 use serde_json::json;
 use sha1::{Digest, Sha1};
 
@@ -225,12 +229,110 @@ fn parse_ok(raw: &str) -> Value {
     serde_json::from_str(raw).expect("json")
 }
 
+async fn invoke_tool_with(
+    resolver: Option<ClientResolver>,
+    store: Arc<MemoryGraph>,
+    telemetry: Arc<dyn FindingTelemetry>,
+    admitted: bool,
+    args: Value,
+) -> Result<Value, String> {
+    let graph = build_agent(AgentBuild {
+        model: Arc::new(GenericFakeChatModel::new([
+            messages::ai(
+                "",
+                None,
+                &[messages::ToolCall::new("validate_finding", args, "validate-1")],
+            ),
+            json!("Recorded."),
+        ])),
+        role: "analyst".into(),
+        system_prompt: "Use validate_finding as data.".into(),
+        backend: Arc::new(StateBackend) as BackendRef,
+        subagents: vec![],
+        tools: vec![tool_with(resolver, store, telemetry, admitted)],
+        model_info: ModelInfo::default(),
+        step_budget: None,
+        budget: None,
+        sandbox_notification: None,
+        model_override: None,
+        run_controls: None,
+    })
+    .expect("graph");
+    let state = json!({
+        "messages":[{"role":"user","content":"Validate finding"}],
+        "engagement_name": ENGAGEMENT,
+        "workspace_path": "/workspace/eng"
+    });
+    match Arc::new(graph).invoke(state).await {
+        Ok(output) => {
+            let message = output.value["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| {
+                    message.get("tool_call_id").and_then(Value::as_str) == Some("validate-1")
+                })
+                .unwrap();
+            let text = messages::content_text(message);
+            let trimmed = text.trim();
+            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                return Ok(value);
+            }
+            let start = trimmed.find('{').expect("tool json");
+            let end = trimmed.rfind('}').expect("tool json");
+            Ok(serde_json::from_str(&trimmed[start..=end]).expect("tool json"))
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn client(fake: Arc<FakeSession>) -> Arc<SandboxDaemonClient> {
     Arc::new(SandboxDaemonClient::with_request_transport(fake))
 }
 
 fn complete(marker: &str) -> String {
     format!("{marker}\n[DCPTN_COMPLETE exit=0]")
+}
+
+#[tokio::test]
+async fn admitted_validate_finding_resolves_host_workspace_and_runs_at_sandbox_root() {
+    let vuln_id = MemoryGraph::vuln_id("SSRF");
+    let mut props = Map::new();
+    props.insert("severity".into(), json!("high"));
+    let store = Arc::new(MemoryGraph::with_vuln("SSRF", props));
+    let fake = Arc::new(FakeSession::owned([Ok(complete("uid=0(root)"))]));
+    let daemon = client(fake.clone());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_resolver = seen.clone();
+    let resolver: ClientResolver = Arc::new(move |workspace| {
+        seen_resolver.lock().expect("seen").push(workspace);
+        let daemon = daemon.clone();
+        Box::pin(async move { Ok(daemon) })
+    });
+    let result = invoke_tool_with(
+        Some(resolver),
+        store,
+        Arc::new(CaptureTelemetry::default()),
+        true,
+        json!({
+            "vuln_id": vuln_id,
+            "poc_command": "id",
+            "success_patterns": "uid=0",
+        }),
+    )
+    .await
+    .expect("invoke");
+    assert_eq!(result["validated"], true);
+    assert_eq!(
+        seen.lock().expect("seen").as_slice(),
+        ["/workspace/eng".to_string()]
+    );
+    let calls = fake.calls.lock().expect("calls");
+    let execute = calls
+        .iter()
+        .find(|(path, _)| path == "/execute_tmux")
+        .expect("execute_tmux");
+    assert_eq!(execute.1["workspace_path"], json!("/workspace"));
 }
 
 #[test]

@@ -76,6 +76,7 @@ impl PatchStore for MemoryStore {
 struct FakeSession {
     outputs: StdMutex<VecDeque<String>>,
     commands: StdMutex<Vec<String>>,
+    workspace_paths: StdMutex<Vec<String>>,
 }
 
 impl FakeSession {
@@ -83,6 +84,7 @@ impl FakeSession {
         Self {
             outputs: StdMutex::new(outputs.into_iter().collect()),
             commands: StdMutex::new(Vec::new()),
+            workspace_paths: StdMutex::new(Vec::new()),
         }
     }
 }
@@ -101,6 +103,12 @@ impl SessionRequest for FakeSession {
                         .lock()
                         .expect("commands")
                         .push(command.to_owned());
+                }
+                if let Some(workspace) = body.get("workspace_path").and_then(Value::as_str) {
+                    self.workspace_paths
+                        .lock()
+                        .expect("workspace_paths")
+                        .push(workspace.to_owned());
                 }
                 self.outputs
                     .lock()
@@ -721,11 +729,63 @@ async fn invoke_patch(tools: Vec<ToolRef>, name: &str, args: Value) -> Result<Va
 }
 
 #[tokio::test]
+async fn admitted_patch_verify_resolves_host_workspace_and_runs_at_sandbox_root() {
+    let store = Arc::new(MemoryStore::default());
+    let vuln_id = store.seed_vuln();
+    let proposed = parse(
+        &propose(
+            store.as_ref(),
+            ENGAGEMENT,
+            &vuln_id,
+            "diff",
+            "fix: sqli",
+            "",
+            false,
+        )
+        .await
+        .expect("propose"),
+    );
+    let patch_id = proposed["id"].as_str().unwrap().to_owned();
+    let fake = Arc::new(FakeSession::new([complete("all good, no sql error", 0)]));
+    let daemon = Arc::new(SandboxDaemonClient::with_request_transport(fake.clone()));
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let seen_resolver = seen.clone();
+    let resolver: ClientResolver = Arc::new(move |workspace| {
+        seen_resolver.lock().expect("seen").push(workspace);
+        let daemon = daemon.clone();
+        Box::pin(async move { Ok(daemon) })
+    });
+    let result = invoke_patch(
+        tools_with(Some(resolver), store, true),
+        "patch_verify",
+        json!({
+            "patch_id": patch_id,
+            "poc_command": "probe-patched-target",
+            "success_patterns": "sql syntax error",
+        }),
+    )
+    .await
+    .expect("invoke");
+    assert_eq!(result["status"], "verified");
+    assert_eq!(
+        seen.lock().expect("seen").as_slice(),
+        ["/workspace/patch-eng".to_string()]
+    );
+    assert_eq!(
+        fake.workspace_paths
+            .lock()
+            .expect("workspace_paths")
+            .as_slice(),
+        ["/workspace".to_string()]
+    );
+}
+
+#[tokio::test]
 async fn graph_invoke_proposes_through_memory_store() {
     let store = Arc::new(MemoryStore::default());
     let vuln_id = store.seed_vuln();
     let result = invoke_patch(
-        tools_with(None, store),
+        tools_with(None, store, false),
         "patch_propose",
         json!({
             "vuln_id": vuln_id,

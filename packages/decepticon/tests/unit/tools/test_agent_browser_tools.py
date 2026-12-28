@@ -71,6 +71,20 @@ async def test_capabilities_round_trip_through_runner(monkeypatch: pytest.Monkey
     assert argv[argv.index("--provider") + 1] == "chrome"
 
 
+async def test_admitted_openshell_browser_runs_at_sandbox_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import decepticon.backends.factory as factory
+
+    monkeypatch.delenv(agent_tools.PROVIDER_ENV, raising=False)
+    sandbox = _install(monkeypatch)
+    monkeypatch.setattr(factory, "is_openshell_sandbox", lambda _candidate: True)
+    out = await _tool("browser_capabilities").ainvoke({})
+    assert out.startswith("[browser capabilities via chrome] OK")
+    argv = shlex.split(sandbox.commands[0])
+    assert argv[argv.index("--workspace") + 1] == "/workspace"
+
+
 async def test_typed_args_become_contract_request(monkeypatch: pytest.MonkeyPatch) -> None:
     sandbox = _install(monkeypatch)
     monkeypatch.setenv(agent_tools.PROVIDER_ENV, "no-such-browser")

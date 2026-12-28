@@ -157,6 +157,7 @@ async fn inline_or_scratch(
     output: String,
     session: &str,
     workspace: &str,
+    root_is_engagement: bool,
 ) -> Result<String, String> {
     if output.chars().count() <= INLINE_LIMIT
         || STATUS_PREFIXES
@@ -176,7 +177,7 @@ async fn inline_or_scratch(
         .collect::<String>();
     let lines = output.matches('\n').count() + 1;
     let chars = output.chars().count();
-    if workspace == "/workspace" {
+    if workspace == "/workspace" && !root_is_engagement {
         return Ok(format!(
             "{}\n\n[... {lines} lines / {chars} chars truncated. No engagement workspace was available, so output was not written to the root scratch directory. ...]\n\n...{}",
             head.trim(),
@@ -217,7 +218,7 @@ pub fn bash_tools(client: Arc<SandboxDaemonClient>) -> Vec<ToolRef> {
         let client = client.clone();
         Box::pin(async move { Ok(client) })
     });
-    bash_tools_with_resolver(resolve, false)
+    bash_tools_with_resolver(resolve, false, false)
 }
 
 /// Resolve the approved OpenShell binding for every tool call. All four tools
@@ -227,7 +228,7 @@ pub fn admitted_bash_tools(resolver: Arc<LocalBindingResolver>) -> Vec<ToolRef> 
         let resolver = resolver.clone();
         Box::pin(async move { Ok(resolver.resolve(&workspace).await?.daemon.clone()) })
     });
-    bash_tools_with_resolver(resolve, false)
+    bash_tools_with_resolver(resolve, false, true)
 }
 
 pub(crate) fn work_bash_tools(scope: WorkGraphScope) -> Vec<ToolRef> {
@@ -235,10 +236,14 @@ pub(crate) fn work_bash_tools(scope: WorkGraphScope) -> Vec<ToolRef> {
         let scope = scope.clone();
         Box::pin(async move { scope.daemon_for_workspace(&workspace) })
     });
-    bash_tools_with_resolver(resolve, true)
+    bash_tools_with_resolver(resolve, true, false)
 }
 
-fn bash_tools_with_resolver(client: ClientResolver, exact_work_root: bool) -> Vec<ToolRef> {
+fn bash_tools_with_resolver(
+    client: ClientResolver,
+    exact_work_root: bool,
+    admitted: bool,
+) -> Vec<ToolRef> {
     let reads = Arc::new(PassiveReads::default());
     let bash_client = client.clone();
     let bash_reads = reads.clone();
@@ -258,6 +263,11 @@ fn bash_tools_with_resolver(client: ClientResolver, exact_work_root: bool) -> Ve
             let reads = bash_reads.clone();
             async move {
                 let workspace = workspace(&runtime.state, exact_work_root)?;
+                let sandbox_workspace = if admitted {
+                    crate::workspace::SANDBOX_WORKSPACE.to_owned()
+                } else {
+                    workspace.clone()
+                };
                 let session = session(argument(&args, "session", "main"))?;
                 let raw = argument(&args, "command", "");
                 let is_input = args.get("is_input").and_then(Value::as_bool).unwrap_or(false);
@@ -270,7 +280,7 @@ fn bash_tools_with_resolver(client: ClientResolver, exact_work_root: bool) -> Ve
                 let background = args.get("background").and_then(Value::as_bool).unwrap_or(false);
                 if background && !command.is_empty() {
                     reads.reset(&workspace, &session);
-                    client.start_background(&command, &session, Some(&workspace)).await.map_err(fail)?;
+                    client.start_background(&command, &session, Some(&sandbox_workspace)).await.map_err(fail)?;
                     return Ok::<_, Fail>(format!(
                         "[BACKGROUND] Command started in session '{session}'.\nDo NOT poll — you will be notified when it completes.\nDo productive work NOW (curl/dig/whois on 'main', enumerate other targets, etc).\nInspect early progress with bash_output(session=\"{session}\")."
                     ));
@@ -279,12 +289,12 @@ fn bash_tools_with_resolver(client: ClientResolver, exact_work_root: bool) -> Ve
                 if !passive {
                     reads.reset(&workspace, &session);
                 }
-                let output = client.execute_tmux_async(&command, &session, Some(timeout), is_input, Some(&workspace)).await.map_err(fail)?;
+                let output = client.execute_tmux_async(&command, &session, Some(timeout), is_input, Some(&sandbox_workspace)).await.map_err(fail)?;
                 let mut output = sanitize(&output);
                 if passive {
                     output.push_str(&reads.note(&workspace, &session, &output));
                 }
-                inline_or_scratch(&client, output, &session, &workspace).await.map_err(fail)
+                inline_or_scratch(&client, output, &session, &sandbox_workspace, admitted).await.map_err(fail)
             }
         },
     ).into_ref();
@@ -299,17 +309,22 @@ fn bash_tools_with_resolver(client: ClientResolver, exact_work_root: bool) -> Ve
             let reads = output_reads.clone();
             async move {
                 let workspace = workspace(&runtime.state, exact_work_root)?;
+                let sandbox_workspace = if admitted {
+                    crate::workspace::SANDBOX_WORKSPACE.to_owned()
+                } else {
+                    workspace.clone()
+                };
                 let session = session(argument(&args, "session", "main"))?;
                 let client = client(workspace.clone()).await.map_err(fail)?;
-                let job = client.poll_completion(&session, Some(&workspace)).await.map_err(fail)?;
-                let diff = sanitize(&client.read_session_log_diff(&session, Some(&workspace)).await.map_err(fail)?);
+                let job = client.poll_completion(&session, Some(&sandbox_workspace)).await.map_err(fail)?;
+                let diff = sanitize(&client.read_session_log_diff(&session, Some(&sandbox_workspace)).await.map_err(fail)?);
                 let Some(job) = job else {
                     reads.reset(&workspace, &session);
                     return Ok::<_, Fail>(format!("[IDLE] No background job in session '{session}'.{}", if diff.is_empty() { String::new() } else { format!("\n{diff}") }));
                 };
                 let duration = client.job_elapsed(&job).map_err(fail)?;
                 if job.status == "done" {
-                    client.mark_consumed(&session, Some(&workspace)).map_err(fail)?;
+                    client.mark_consumed(&session, Some(&sandbox_workspace)).map_err(fail)?;
                     reads.reset(&workspace, &session);
                     let body = if diff.is_empty() { "(no new output)" } else { &diff };
                     let code = job.exit_code.map_or("None".into(), |code| code.to_string());
@@ -338,15 +353,20 @@ fn bash_tools_with_resolver(client: ClientResolver, exact_work_root: bool) -> Ve
             let reads = kill_reads.clone();
             async move {
                 let workspace = workspace(&runtime.state, exact_work_root)?;
+                let sandbox_workspace = if admitted {
+                    crate::workspace::SANDBOX_WORKSPACE.to_owned()
+                } else {
+                    workspace.clone()
+                };
                 let session = session(argument(&args, "session", ""))?;
                 let client = client(workspace.clone()).await.map_err(fail)?;
                 client
-                    .kill_session(&session, Some(&workspace))
+                    .kill_session(&session, Some(&sandbox_workspace))
                     .await
                     .map_err(fail)?;
                 reads.reset(&workspace, &session);
                 let log = client
-                    .session_log_path(&session, Some(&workspace))
+                    .session_log_path(&session, Some(&sandbox_workspace))
                     .await
                     .map_err(fail)?;
                 Ok::<_, Fail>(format!(
@@ -364,15 +384,20 @@ fn bash_tools_with_resolver(client: ClientResolver, exact_work_root: bool) -> Ve
             let client = client.clone();
             async move {
                 let workspace = workspace(&runtime.state, exact_work_root)?;
-                let client = client(workspace.clone()).await.map_err(fail)?;
-                let jobs = client.local_jobs(Some(&workspace)).map_err(fail)?;
+                let sandbox_workspace = if admitted {
+                    crate::workspace::SANDBOX_WORKSPACE.to_owned()
+                } else {
+                    workspace.clone()
+                };
+                let client = client(workspace).await.map_err(fail)?;
+                let jobs = client.local_jobs(Some(&sandbox_workspace)).map_err(fail)?;
                 for job in jobs.iter().filter(|job| job.status == "running") {
                     client
-                        .poll_completion(&job.session, Some(&workspace))
+                        .poll_completion(&job.session, Some(&sandbox_workspace))
                         .await
                         .map_err(fail)?;
                 }
-                let jobs = client.local_jobs(Some(&workspace)).map_err(fail)?;
+                let jobs = client.local_jobs(Some(&sandbox_workspace)).map_err(fail)?;
                 if jobs.is_empty() {
                     return Ok::<_, Fail>("[EMPTY] No tracked background jobs.".to_string());
                 }
@@ -495,7 +520,7 @@ mod tests {
             invoke_with_tools(
                 "bash",
                 json!({"command":"echo probe","description":"Probe the target"}),
-                bash_tools_with_resolver(resolve.clone(), false),
+                bash_tools_with_resolver(resolve.clone(), false, false),
                 workspace,
             )
             .await;
@@ -645,6 +670,102 @@ mod tests {
             "/workspace"
         );
         assert!(workspace(&json!({"workspace_path":"/workspace/eng"}), true).is_err());
+    }
+
+    #[tokio::test]
+    async fn admitted_bash_resolves_host_workspace_and_runs_at_sandbox_root() {
+        let fake = Arc::new(FakeSession::default());
+        let client = Arc::new(SandboxDaemonClient::with_request_transport(fake.clone()));
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let seen = requested.clone();
+        let selected = client.clone();
+        let resolve: ClientResolver = Arc::new(move |workspace| {
+            seen.lock().expect("requested").push(workspace);
+            let client = selected.clone();
+            Box::pin(async move { Ok(client) })
+        });
+        let tools = bash_tools_with_resolver(resolve, false, true);
+        invoke_with_tools(
+            "bash",
+            json!({"command":"echo probe","description":"Probe the target","background":true,"session":"probe"}),
+            tools,
+            "/workspace/q2-badi2",
+        )
+        .await;
+        assert_eq!(
+            requested.lock().expect("requested").as_slice(),
+            ["/workspace/q2-badi2"]
+        );
+        let calls = fake.seen.lock().expect("routes");
+        assert_eq!(calls[0].0, "/start_background");
+        assert_eq!(calls[0].1["workspace_path"], "/workspace");
+        assert!(client.local_job("probe", Some("/workspace")).is_some());
+    }
+
+    struct ScratchSession {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl SessionRequest for ScratchSession {
+        fn request<'a>(
+            &'a self,
+            path: &'a str,
+            body: Value,
+            _timeout: f64,
+        ) -> Fut<'a, Result<Value, String>> {
+            self.calls.lock().expect("calls").push((path.into(), body.clone()));
+            let response = match path {
+                "/execute" => Ok(json!({"output":"ok","exit_code":0,"truncated":false})),
+                "/upload_files" => {
+                    let files: Vec<_> = body["files"]
+                        .as_array()
+                        .expect("files")
+                        .iter()
+                        .map(|item| json!({"path":item["path"],"error":null}))
+                        .collect();
+                    Ok(json!({"files":files}))
+                }
+                other => Err(format!("unexpected route {other}")),
+            };
+            Box::pin(async move { response })
+        }
+    }
+
+    #[tokio::test]
+    async fn admitted_scratch_allows_sandbox_root_but_legacy_root_stays_blocked() {
+        let large = "x".repeat(INLINE_LIMIT + 10);
+        for (admitted, workspace, saved) in [
+            (true, "/workspace", true),
+            (false, "/workspace", false),
+            (false, "/workspace/eng", true),
+        ] {
+            let fake = Arc::new(ScratchSession {
+                calls: Mutex::new(Vec::new()),
+            });
+            let client = SandboxDaemonClient::with_request_transport(fake.clone());
+            let output = inline_or_scratch(
+                &client,
+                large.clone(),
+                "probe",
+                workspace,
+                admitted,
+            )
+            .await
+            .expect("scratch handling");
+            let calls = fake.calls.lock().expect("calls");
+            if saved {
+                assert!(output.contains(&format!("{workspace}/.scratch/probe_")));
+                assert!(
+                    calls.iter().any(|(path, body)| path == "/upload_files"
+                        && body["files"][0]["path"]
+                            .as_str()
+                            .is_some_and(|path| path.starts_with(&format!("{workspace}/.scratch/"))))
+                );
+            } else {
+                assert!(output.contains("not written to the root scratch directory"));
+                assert!(calls.is_empty());
+            }
+        }
     }
 
     #[test]

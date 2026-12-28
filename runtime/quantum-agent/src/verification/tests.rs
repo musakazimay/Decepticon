@@ -208,7 +208,7 @@ async fn graph_tool_returns_python_json_string() {
         model,
         AgentOpts {
             name: Some("finding_verifier".into()),
-            tools: vec![tool_with_resolver(resolver, false)],
+            tools: vec![tool_with_resolver(resolver, false, false)],
             model_info: ModelInfo::default(),
             ..Default::default()
         },
@@ -229,6 +229,68 @@ async fn graph_tool_returns_python_json_string() {
     let result: Value = serde_json::from_str(&tool_content).expect("JSON string response");
     assert_eq!(result["validated"], true);
     assert_eq!(fake.calls.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn admitted_verifier_resolves_host_workspace_and_runs_at_sandbox_root() {
+    let fake = Arc::new(FakeSession::new([
+        Ok("EXPLOITED\n[DCPTN_COMPLETE exit=0]"),
+        Ok("DENIED\n[DCPTN_COMPLETE exit=0]"),
+    ]));
+    let client = Arc::new(SandboxDaemonClient::with_request_transport(fake.clone()));
+    let requested = Arc::new(Mutex::new(Vec::new()));
+    let seen = requested.clone();
+    let resolver: ClientResolver = Arc::new(move |workspace| {
+        seen.lock().expect("requested").push(workspace);
+        let client = client.clone();
+        Box::pin(async move { Ok(client) })
+    });
+    let model = Arc::new(GenericFakeChatModel::new([
+        messages::ai(
+            "",
+            None,
+            &[messages::ToolCall::new(
+                "validate_workspace_finding",
+                Value::Object(args()),
+                "tool-1",
+            )],
+        ),
+        messages::ai("done", None, &[]),
+    ]));
+    let graph = create_quantum_agent(
+        model,
+        AgentOpts {
+            name: Some("finding_verifier".into()),
+            tools: vec![tool_with_resolver(resolver, false, true)],
+            middleware: vec![Arc::new(crate::engagement::EngagementContextMiddleware)],
+            model_info: ModelInfo::default(),
+            ..Default::default()
+        },
+    )
+    .expect("graph");
+    let state = Arc::new(graph)
+        .invoke(json!({"messages":[{"role":"user","content":"check"}],"workspace_path":"/workspace/q2-badi2"}))
+        .await
+        .expect("invoke")
+        .value;
+    let tool_content = state["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| messages::is_tool(message))
+        .map(messages::content_text)
+        .expect("tool response");
+    let result: Value = serde_json::from_str(&tool_content).expect("JSON string response");
+    assert_eq!(result["validated"], true);
+    assert_eq!(
+        requested.lock().expect("requested").as_slice(),
+        ["/workspace/q2-badi2"]
+    );
+    let calls = fake.calls.lock().expect("calls");
+    assert_eq!(calls.len(), 3);
+    for call in calls.iter() {
+        assert_eq!(call.1["workspace_path"], "/workspace");
+    }
 }
 
 #[test]

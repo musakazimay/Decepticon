@@ -349,6 +349,24 @@ def _with_workspace_kwargs(workspace_path: str) -> dict[str, str]:
     return {"workspace_path": workspace_path}
 
 
+def _sandbox_workspace_path(
+    workspace_path: str, sandbox: BashSandboxProtocol | None
+) -> tuple[str, bool]:
+    """Return ``(daemon_workspace, admitted)`` for the resolved sandbox.
+
+    An admitted OpenShell sandbox materializes the engagement at ``/workspace``
+    inside the sandbox; the host ``workspace_path`` only identifies the
+    binding/RoE. Non-OpenShell sandboxes keep the shared-root engagement path.
+    """
+    if sandbox is None:
+        return workspace_path, False
+    from decepticon.backends.factory import is_openshell_sandbox
+
+    if is_openshell_sandbox(sandbox):
+        return "/workspace", True
+    return workspace_path, False
+
+
 @contextlib.contextmanager
 def bash_workspace(workspace_path: str):
     """Temporarily scope bash tools to one engagement workspace."""
@@ -361,7 +379,10 @@ def bash_workspace(workspace_path: str):
 
 
 async def _prune_old_scratch(
-    workspace_path: str = "/workspace", sandbox: BashSandboxProtocol | None = None
+    workspace_path: str = "/workspace",
+    sandbox: BashSandboxProtocol | None = None,
+    *,
+    root_is_engagement: bool = False,
 ) -> None:
     """Drop scratch files older than SCRATCH_TTL_MINUTES.
 
@@ -373,7 +394,7 @@ async def _prune_old_scratch(
     """
     if sandbox is None:
         sandbox = get_sandbox()
-    if sandbox is None or workspace_path == "/workspace":
+    if sandbox is None or (workspace_path == "/workspace" and not root_is_engagement):
         return
 
     now = time.monotonic()
@@ -399,6 +420,8 @@ async def _offload_large_output(
     session: str,
     workspace_path: str = "/workspace",
     sandbox: BashSandboxProtocol | None = None,
+    *,
+    root_is_engagement: bool = False,
 ) -> str:
     """Return a scratch-file reference on success or the full output on upload failure.
 
@@ -410,7 +433,7 @@ async def _offload_large_output(
     if sandbox is None:
         raise RuntimeError("bash tool invoked without a sandbox set in the contextvar")
 
-    if workspace_path == "/workspace":
+    if workspace_path == "/workspace" and not root_is_engagement:
         head_preview = output[:2000].strip()
         tail_preview = output[-1000:].strip()
         line_count = output.count("\n") + 1
@@ -484,9 +507,10 @@ async def bash(
         raise RuntimeError("HTTPTransportSandbox not initialized. Call set_sandbox() first.")
 
     workspace_path = _workspace_path_from_config(config)
+    sandbox_workspace, admitted = _sandbox_workspace_path(workspace_path, _sandbox)
     # Best-effort TTL prune of <engagement>/.scratch/ (throttled internally)
 
-    await _prune_old_scratch(workspace_path, _sandbox)
+    await _prune_old_scratch(sandbox_workspace, _sandbox, root_is_engagement=admitted)
 
     # Strip leading/trailing newlines before sending to the sandbox.
     # LLM agents frequently wrap commands in block-form like
@@ -510,7 +534,7 @@ async def bash(
                 _sandbox.start_background,
                 command=command,
                 session=session,
-                **_with_workspace_kwargs(workspace_path),
+                **_with_workspace_kwargs(sandbox_workspace),
             )
         )
         return (
@@ -531,7 +555,7 @@ async def bash(
         session=session,
         timeout=timeout,
         is_input=is_input,
-        **_with_workspace_kwargs(workspace_path),
+        **_with_workspace_kwargs(sandbox_workspace),
     )
 
     # Sanitize: surrogates → ANSI strip → repetitive line compression
@@ -547,7 +571,14 @@ async def bash(
     # Tier 2 (>15K): offload to file, return preview + file reference
     # Tier 3 (>5M): handled by size watchdog in sandbox_kernel/tmux.py (command killed)
     if len(result) > INLINE_LIMIT and not result.startswith(_STATUS_PREFIXES):
-        return await _offload_large_output(result, command, session, workspace_path, _sandbox)
+        return await _offload_large_output(
+            result,
+            command,
+            session,
+            sandbox_workspace,
+            _sandbox,
+            root_is_engagement=admitted,
+        )
 
     return result
 
@@ -575,19 +606,20 @@ async def bash_output(session: str = "main", *, config: RunnableConfig) -> str:
         raise RuntimeError("HTTPTransportSandbox not initialized.")
 
     workspace_path = _workspace_path_from_config(config)
+    sandbox_workspace, _admitted = _sandbox_workspace_path(workspace_path, _sandbox)
 
     job = await to_thread.run_sync(
         partial(
             _sandbox.poll_completion,
             session,
-            **_with_workspace_kwargs(workspace_path),
+            **_with_workspace_kwargs(sandbox_workspace),
         )
     )
     diff_raw = await to_thread.run_sync(
         partial(
             _sandbox.read_session_log_diff,
             session,
-            **_with_workspace_kwargs(workspace_path),
+            **_with_workspace_kwargs(sandbox_workspace),
         )
     )
     diff = _sanitize_output(diff_raw) if diff_raw else ""
@@ -640,9 +672,10 @@ async def bash_kill(session: str, *, config: RunnableConfig) -> str:
         raise RuntimeError("HTTPTransportSandbox not initialized.")
 
     workspace_path = _workspace_path_from_config(config)
+    sandbox_workspace, _admitted = _sandbox_workspace_path(workspace_path, _sandbox)
 
     await to_thread.run_sync(
-        partial(_sandbox.kill_session, session, **_with_workspace_kwargs(workspace_path))
+        partial(_sandbox.kill_session, session, **_with_workspace_kwargs(sandbox_workspace))
     )
 
     _reset_passive_read(workspace_path, session)
@@ -650,7 +683,7 @@ async def bash_kill(session: str, *, config: RunnableConfig) -> str:
         partial(
             _sandbox.session_log_path,
             session,
-            workspace_path,
+            sandbox_workspace,
         )
     )
     return f"[KILLED] session '{session}' terminated. Log preserved at {log_path}."
@@ -668,19 +701,22 @@ async def bash_status(*, config: RunnableConfig) -> str:
         raise RuntimeError("HTTPTransportSandbox not initialized.")
 
     workspace_path = _workspace_path_from_config(config)
+    sandbox_workspace, _admitted = _sandbox_workspace_path(workspace_path, _sandbox)
 
     # Poll all known running jobs first, then take ONE snapshot for the table.
     for job in _sandbox._jobs.all_jobs():
-        if job.status == "running" and job.workspace_path == workspace_path:
+        if job.status == "running" and job.workspace_path == sandbox_workspace:
             await to_thread.run_sync(
                 partial(
                     _sandbox.poll_completion,
                     job.session,
-                    **_with_workspace_kwargs(workspace_path),
+                    **_with_workspace_kwargs(sandbox_workspace),
                 )
             )
 
-    jobs = [job for job in _sandbox._jobs.all_jobs() if job.workspace_path == workspace_path]
+    jobs = [
+        job for job in _sandbox._jobs.all_jobs() if job.workspace_path == sandbox_workspace
+    ]
     if not jobs:
         return "[EMPTY] No tracked background jobs."
 

@@ -550,7 +550,11 @@ fn propose_tool(store: Arc<dyn PatchStore>) -> ToolRef {
     .into_ref()
 }
 
-fn verify_tool(resolver: Option<ClientResolver>, store: Arc<dyn PatchStore>) -> ToolRef {
+fn verify_tool(
+    resolver: Option<ClientResolver>,
+    store: Arc<dyn PatchStore>,
+    admitted: bool,
+) -> ToolRef {
     tool_fn(
         "patch_verify",
         "Re-run the PoC against the patched target and verify the fix holds.",
@@ -587,13 +591,18 @@ fn verify_tool(resolver: Option<ClientResolver>, store: Arc<dyn PatchStore>) -> 
                     Some(resolver) => resolver(workspace.clone()).await.ok(),
                     None => None,
                 };
+                let sandbox_workspace = if admitted {
+                    crate::workspace::SANDBOX_WORKSPACE.to_owned()
+                } else {
+                    workspace
+                };
                 let _guard = GRAPH_LOCK.lock().await;
                 let engagement = engagement(&runtime.state)
                     .map_err(|error| Fail::Py("ValueError", error.to_owned()))?;
                 let text = verify(
                     store.as_ref(),
                     engagement,
-                    runner_for(sandbox, workspace),
+                    runner_for(sandbox, sandbox_workspace),
                     &patch_id,
                     &poc_command,
                     &success_patterns,
@@ -607,14 +616,18 @@ fn verify_tool(resolver: Option<ClientResolver>, store: Arc<dyn PatchStore>) -> 
     .into_ref()
 }
 
-fn tools_with(resolver: Option<ClientResolver>, store: Arc<dyn PatchStore>) -> Vec<ToolRef> {
-    vec![propose_tool(store.clone()), verify_tool(resolver, store)]
+fn tools_with(
+    resolver: Option<ClientResolver>,
+    store: Arc<dyn PatchStore>,
+    admitted: bool,
+) -> Vec<ToolRef> {
+    vec![propose_tool(store.clone()), verify_tool(resolver, store, admitted)]
 }
 
 /// Unattached production constructors. Sandbox stays uninitialized until a
 /// caller supplies an admitted resolver.
 pub fn tools() -> Vec<ToolRef> {
-    tools_with(None, Arc::new(Neo4jPatchStore::default()))
+    tools_with(None, Arc::new(Neo4jPatchStore::default()), false)
 }
 
 /// Same tools bound to an admitted local sandbox resolver. Still unattached.
@@ -623,7 +636,7 @@ pub fn admitted_tools(resolver: Arc<LocalBindingResolver>) -> Vec<ToolRef> {
         let resolver = resolver.clone();
         Box::pin(async move { Ok(resolver.resolve(&workspace).await?.daemon.clone()) })
     });
-    tools_with(Some(client), Arc::new(Neo4jPatchStore::default()))
+    tools_with(Some(client), Arc::new(Neo4jPatchStore::default()), true)
 }
 
 #[derive(Default)]

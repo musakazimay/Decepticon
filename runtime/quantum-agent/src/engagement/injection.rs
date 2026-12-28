@@ -135,6 +135,40 @@ mod tests {
             "safe"
         );
     }
+
+    #[test]
+    fn admitted_engagement_renders_sandbox_root_and_host_deconfliction() {
+        let state: Map<String, Value> = serde_json::json!({
+            "engagement_name": "q2-badi2",
+            "workspace_path": "/workspace/q2-badi2",
+        })
+        .as_object()
+        .expect("state")
+        .clone();
+        let requested = std::cell::RefCell::new(Vec::new());
+        let reader = |workspace: &str| {
+            requested.borrow_mut().push(workspace.to_owned());
+            Some(
+                serde_json::json!({"deconfliction_code": "blue-team"})
+                    .as_object()
+                    .expect("deconfliction")
+                    .clone(),
+            )
+        };
+
+        let admitted = render_with(&state, true, reader);
+        assert!(admitted.contains("Workspace root: /workspace\n"), "{admitted}");
+        assert!(admitted.contains("under /workspace/plan/"), "{admitted}");
+        assert!(admitted.contains("Deconfliction code: blue-team"), "{admitted}");
+        assert!(!admitted.contains("Workspace root: /workspace/q2-badi2"), "{admitted}");
+        assert_eq!(requested.borrow().as_slice(), ["/workspace/q2-badi2"]);
+
+        let direct = render_with_mode(&state, false);
+        assert!(
+            direct.contains("Workspace root: /workspace/q2-badi2"),
+            "{direct}"
+        );
+    }
 }
 
 pub(super) fn benchmark(
@@ -198,7 +232,25 @@ fn benchmark_mode() -> bool {
     )
 }
 
+fn admitted_openshell() -> bool {
+    std::env::var("DECEPTICON_OPENSHELL_ENDPOINT")
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+}
+
 pub(super) fn render(state: &Map<String, Value>) -> String {
+    render_with_mode(state, admitted_openshell())
+}
+
+pub(super) fn render_with_mode(state: &Map<String, Value>, admitted: bool) -> String {
+    render_with(state, admitted, load_deconfliction)
+}
+
+fn render_with(
+    state: &Map<String, Value>,
+    admitted: bool,
+    deconfliction_reader: impl Fn(&str) -> Option<Map<String, Value>>,
+) -> String {
     let mut sections = Vec::new();
     let slug = text(state, "engagement_name");
     let workspace = state
@@ -207,8 +259,13 @@ pub(super) fn render(state: &Map<String, Value>) -> String {
         .filter(|value| !value.is_empty())
         .unwrap_or("/workspace");
     if !slug.is_empty() {
-        sections.push(engagement(slug, workspace));
-        if let Some(data) = load_deconfliction(workspace) {
+        let root = if admitted {
+            crate::workspace::SANDBOX_WORKSPACE
+        } else {
+            workspace
+        };
+        sections.push(engagement(slug, root));
+        if let Some(data) = deconfliction_reader(workspace) {
             let block = deconfliction(&data);
             if !block.is_empty() {
                 sections.push(block);

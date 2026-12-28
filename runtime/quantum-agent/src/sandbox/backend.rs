@@ -44,7 +44,12 @@ pub fn admitted_engagement_backend(resolver: Arc<LocalBindingResolver>) -> Backe
             Ok(binding.filesystem_backend())
         })
     });
-    Arc::new(EngagementBackend::with_resolver(resolve, false, false))
+    Arc::new(EngagementBackend::with_resolver_scope(
+        resolve,
+        false,
+        false,
+        Some(crate::workspace::SANDBOX_WORKSPACE.into()),
+    ))
 }
 
 impl LocalBinding {

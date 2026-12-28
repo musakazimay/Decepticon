@@ -34,7 +34,7 @@ def _workspace(raw: str) -> Path:
     # Managed OpenShell sessions bind the engagement at /workspace itself;
     # shared HTTP sandboxes use /workspace/<slug>.
     path = Path(raw).resolve()
-    root = Path("/workspace")
+    root = Path("/workspace").resolve()
     if path != root and root not in path.parents:
         raise BrowserContractError("workspace must be /workspace or a directory under it")
     return path
