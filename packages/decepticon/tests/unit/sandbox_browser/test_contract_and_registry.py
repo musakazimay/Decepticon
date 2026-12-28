@@ -5,6 +5,9 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
+import shutil
+import subprocess
 import sys
 from importlib.metadata import EntryPoint
 from pathlib import Path
@@ -296,3 +299,95 @@ def test_chrome_headful_default_and_env_override(monkeypatch: pytest.MonkeyPatch
     assert _headless() is True
     monkeypatch.setenv("DECEPTICON_CHROME_HEADLESS", "0")
     assert _headless() is False
+
+
+def test_xvfb_compat_preload_is_added_only_when_built(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from decepticon_sandbox.browser.providers import chrome as chrome_provider
+
+    shim = tmp_path / "libxvfb-seccomp-compat.so"
+    shim.write_bytes(b"")
+    monkeypatch.setattr(chrome_provider, "XVFB_COMPAT_LIB", shim)
+    env = chrome_provider._xvfb_compat_env({"LD_PRELOAD": "/existing.so", "PATH": "/bin"})
+    assert env["LD_PRELOAD"] == f"{shim}{os.pathsep}/existing.so"
+    assert env["PATH"] == "/bin"
+    assert chrome_provider._xvfb_compat_env({"PATH": "/bin"})["LD_PRELOAD"] == str(shim)
+
+    monkeypatch.setattr(chrome_provider, "XVFB_COMPAT_LIB", tmp_path / "missing.so")
+    assert chrome_provider._xvfb_compat_env({"PATH": "/bin"}) == {"PATH": "/bin"}
+
+
+_TEST_CA_PEM = """-----BEGIN CERTIFICATE-----
+MIIDCzCCAfOgAwIBAgIUMFi1ZmXtdAbGt2/Zp+3cJFYytyUwDQYJKoZIhvcNAQEL
+BQAwFTETMBEGA1UEAwwKRGVjZXB0aWNvbjAeFw0yNjEyMjgwMzI4MjlaFw0zNjEy
+MjUwMzI4MjlaMBUxEzARBgNVBAMMCkRlY2VwdGljb24wggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQCVk4Ts2s7680jrYaeI58VAmn+kX9lCZQl8Q4GqQVlI
+HmXHNNFj/qfxZDm33vM81PExWfn4HE0Y3idO9FwFcJXV6PNkE14FrJF1eVBoC6YD
+GynuLDhXGeu1pBXKVBhCn/3QuDtuDlyA2Z3Noml5wYDcAQl4iahIQylShSaJqsAB
+RyhxUPDiXrH1XlpO4XNgmzax0QqUh69TrHWHtxPq6IjHp/WrlTNQKQu+OCJXQSm4
+gN1bKXXauHPKfBmHcZDh7IdK61sjI2GpMkiqz4xDL/1Su5SVks8v73oTAMymLE7G
+SOjpMeynL3ZBcIsUfwcnJAghbkpdgIKf9eQiOyv27tyrAgMBAAGjUzBRMB0GA1Ud
+DgQWBBT9mDIsjgV3h1jFsO8I40lwkAU3vzAfBgNVHSMEGDAWgBT9mDIsjgV3h1jF
+sO8I40lwkAU3vzAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQAu
+q+jcbmsfg4mzuQHPNdv3XFoqg1SZbCWEafJQ6kfj7/vUnN56grcrTul1aUWh8ukw
+4mVgBbci4bMToggRy+eLO0SDwNldk2DFJl5je+ZLy5AVpP5L33Ar8pkakSau5QRN
+n67fLg1mnQO4qPidketmt+HzpVLcPa5jsW/+CjGvCGS8AFzMtIVeRuxO4nx/PG7g
+P/PMZhZFRYSPR13t+m7TGs64IPuFgMu2VpaP22LXpwyflXrp2EiSKGzKZq8XtcDH
+8PqMITsSCIXiFeafwTIXyzoZR/9I+b934YUCV2g3UTwTMAY1SQj0McbIcOUrdLo4
+8dY9PRIIK5c/+JOHn6PY
+-----END CERTIFICATE-----
+"""
+_TEST_CA_SPKI_PIN = "ic/Oc5nsbCYeUo+J0JqcRnSVHVIptj4Qts+9Oc0A3mI="
+
+
+def _chromium_options_with_env(env_overrides: dict[str, str]) -> dict:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node runtime not installed")
+    script = Path(__file__).resolve().parents[3] / (
+        "decepticon_sandbox/web/templates/chromium_options.js"
+    )
+    env = dict(os.environ)
+    for name in (
+        "DECEPTICON_CHROME_CA_FILE",
+        "DECEPTICON_CHROME_SPKI_LIST",
+        "NODE_EXTRA_CA_CERTS",
+    ):
+        env.pop(name, None)
+    env.update(env_overrides)
+    probe = subprocess.run(
+        [
+            node,
+            "-e",
+            "const { chromiumOptions } = require(process.argv[1]);"
+            "console.log(JSON.stringify(chromiumOptions()));",
+            str(script),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    return json.loads(probe.stdout)
+
+
+@pytest.mark.parametrize("env_name", ["DECEPTICON_CHROME_CA_FILE", "NODE_EXTRA_CA_CERTS"])
+def test_chromium_options_pins_openshell_ca_spki_without_disabling_all_errors(
+    tmp_path: Path, env_name: str
+) -> None:
+    ca_file = tmp_path / "ca.crt"
+    ca_file.write_text(_TEST_CA_PEM)
+    options = _chromium_options_with_env({env_name: str(ca_file)})
+    assert f"--ignore-certificate-errors-spki-list={_TEST_CA_SPKI_PIN}" in options["args"]
+    assert "--ignore-certificate-errors" not in options["args"]
+    assert not any(
+        arg == "--ignore-certificate-errors" or arg.startswith("--ignore-certificate-errors=")
+        for arg in options["args"]
+    )
+
+
+def test_chromium_options_accepts_explicit_spki_pin_list() -> None:
+    options = _chromium_options_with_env({"DECEPTICON_CHROME_SPKI_LIST": _TEST_CA_SPKI_PIN})
+    assert f"--ignore-certificate-errors-spki-list={_TEST_CA_SPKI_PIN}" in options["args"]

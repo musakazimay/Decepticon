@@ -104,16 +104,33 @@ context per engagement workspace with:
   `127.0.0.1` with a random bearer token and stores its state in
   `<workspace>/.browser/chrome/server.json` (0600). The token is removed from
   the browser process environment before launch;
+* TLS through the OpenShell supervisor CA: Chromium does not honor
+  `NODE_EXTRA_CA_CERTS`, so `chromium_options.js` derives the CA's SPKI
+  SHA-256 pin from `DECEPTICON_CHROME_CA_FILE` or `NODE_EXTRA_CA_CERTS`
+  (or accepts `DECEPTICON_CHROME_SPKI_LIST`) and passes
+  `--ignore-certificate-errors-spki-list=<pin>`; it never passes
+  `--ignore-certificate-errors`;
+* Xvfb startup under OpenShell's native seccomp policy: Xorg's `Popen()`
+  calls same-UID `setgid(getgid())`/`setuid(getuid())` before invoking
+  `xkbcomp`, which the runtime rejects. The image builds
+  `containers/xvfb-seccomp-compat.c` into
+  `decepticon_sandbox/browser/libxvfb-seccomp-compat.so`; the provider loads it
+  via `LD_PRELOAD` only for the Xvfb process, so the no-op privilege drops
+  succeed while real ID changes still go through libc. The browser tier also
+  installs `xauth` for the `xvfb-run` fallback;
 * a single fresh `about:blank` startup page is reused; restored/navigated
   profile pages are closed on daemon start so no hidden target request runs
   before the agent navigates.
 
-The daemon implements all 34 contract actions (including `captcha_detect`
+The daemon implements all provider contract actions (including `captcha_detect`
 and `captcha_inject`), writes screenshot/PDF
 artifacts under `<workspace>/evidence/browser/`, exports/imports cookies and
 localStorage to `<workspace>/.browser/storage/`, and tears down its browser and
 Xvfb process tree on `shutdown` or `SIGTERM`. It adds no URL allow/deny list:
 every browser connection remains subject to the OpenShell RoE policy.
+`browser_capabilities` lists only these sandbox provider actions;
+`browser_solve_captcha` is a separate management-side orchestration tool and is
+not advertised as a provider action.
 
 Patchright's stealth patches disable the Chrome Console API (its documented
 tradeoff to avoid a CDP leak), so `console_list` returns an empty list while

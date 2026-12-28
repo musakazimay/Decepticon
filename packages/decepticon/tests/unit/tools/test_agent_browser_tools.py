@@ -64,6 +64,8 @@ async def test_capabilities_round_trip_through_runner(monkeypatch: pytest.Monkey
     out = await _tool("browser_capabilities").ainvoke({})
     assert out.startswith("[browser capabilities via chrome] OK")
     assert "navigate" in out
+    assert "captcha_detect" in out and "captcha_inject" in out
+    assert "solve_captcha" not in out
     argv = shlex.split(sandbox.commands[0])
     assert argv[argv.index("--workspace") + 1] == "/workspace/eng1"
     assert argv[argv.index("--provider") + 1] == "chrome"

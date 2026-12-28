@@ -148,7 +148,9 @@ async def _solve_captcha(args: dict[str, Any], config: RunnableConfig | None) ->
     wanted_type = args.get("type")
     wanted_sitekey = args.get("sitekey")
     detect_args = {"type": wanted_type} if wanted_type else {}
-    detect_data, detect_rendered = await _invoke_sandbox_action("captcha_detect", detect_args, config)
+    detect_data, detect_rendered = await _invoke_sandbox_action(
+        "captcha_detect", detect_args, config
+    )
     if detect_data is None:
         return detect_rendered
     provider = str(detect_data.get("provider") or provider)
@@ -174,7 +176,9 @@ async def _solve_captcha(args: dict[str, Any], config: RunnableConfig | None) ->
         selected = item
         break
     if selected is None:
-        return _solve_failure(provider, "captcha_not_found", "no matching captcha widget found on the current page")
+        return _solve_failure(
+            provider, "captcha_not_found", "no matching captcha widget found on the current page"
+        )
     try:
         token = await twocaptcha.solve_captcha_task(
             solver_config,
@@ -191,7 +195,9 @@ async def _solve_captcha(args: dict[str, Any], config: RunnableConfig | None) ->
         "sitekey": selected.get("sitekey"),
         "token": token,
     }
-    inject_data, inject_rendered = await _invoke_sandbox_action("captcha_inject", inject_args, config)
+    inject_data, inject_rendered = await _invoke_sandbox_action(
+        "captcha_inject", inject_args, config
+    )
     if inject_data is None:
         return inject_rendered
     if not inject_data.get("ok"):
@@ -470,7 +476,7 @@ _SPECS: list[tuple[str, str, type[_Args], str]] = [
         "browser_capabilities",
         "capabilities",
         NoArgs,
-        "List the actions the configured browser provider implements.",
+        "List the provider contract actions implemented by the sandbox browser (captcha solving is management-side orchestration, not a provider action).",
     ),
     (
         "browser_solve_captcha",

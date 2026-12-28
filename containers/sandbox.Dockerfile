@@ -91,6 +91,27 @@ RUN set -eu; \
         "gobuster_${GOBUSTER_VERSION#v}_checksums.txt" gobuster; \
     ls -la /out
 
+# ── Xvfb seccomp compatibility shim ──────────────────────────────────────────
+# OpenShell's native runtime seccomp policy rejects same-UID setuid/setgid.
+# Xorg's Popen() calls setgid(getgid())/setuid(getuid()) before exec'ing
+# xkbcomp, so Xvfb aborts with "XKB: Failed to compile keymap" under a managed
+# sandbox. The shim short-circuits only no-op ID transitions; real ID changes
+# still go through libc. Built in a discardable stage and copied into the
+# browser tier.
+FROM kalilinux/kali-rolling@sha256:ab7f9873e9d976d62f59e172350604dd980339f567bfb2eaa5c2bdfaa2dc42b7 AS xvfb-compat-build
+COPY containers/xvfb-seccomp-compat.c /build/xvfb-seccomp-compat.c
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=sandbox-apt-cache \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked,id=sandbox-apt-lists \
+    find /etc/apt -maxdepth 2 -type f \( -name '*.list' -o -name '*.sources' \) \
+        -exec sed -i -e 's|http.kali.org/kali|kali.download/kali|g' \
+        -e 's|https://|http://|g' {} + && \
+    rm -f /etc/apt/apt.conf.d/docker-clean && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends --no-install-suggests gcc libc6-dev && \
+    mkdir -p /out && \
+    cc -shared -fPIC -O2 -Wall -Wextra -Werror -o /out/libxvfb-seccomp-compat.so \
+        /build/xvfb-seccomp-compat.c -ldl
+
 # ── Obscura browser provider build stage (docs/design/browser-providers.md) ──
 # Obscura (Apache-2.0, https://github.com/h4ckf0r0day/obscura) is an optional
 # headless alternative provider behind the agent browser tools; local
@@ -350,7 +371,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=sandbox-apt-cache
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked,id=sandbox-apt-lists \
     if [ "$INSTALL_BROWSER" = "true" ]; then \
         apt-get update && \
-        apt-get install -y --no-install-recommends chromium xvfb fonts-liberation ; \
+        apt-get install -y --no-install-recommends chromium xvfb xauth fonts-liberation ; \
     else \
         echo "INSTALL_BROWSER=false — skipping Chromium + Xvfb + fonts (~1 GB)" ; \
     fi
@@ -404,6 +425,10 @@ ENV GHIDRA_INSTALL_DIR=/opt/ghidra \
 # resolves in every session (managed OpenShell sessions inherit no PYTHONPATH)
 # while workspace files cannot shadow it.
 COPY packages/decepticon/decepticon_sandbox /usr/local/lib/decepticon-sandbox/decepticon_sandbox
+# Xvfb helper for the Chrome provider: lets Xorg's Popen keymap helper run
+# under OpenShell's same-UID seccomp policy (see containers/xvfb-seccomp-compat.c).
+COPY --from=xvfb-compat-build --chmod=0755 /out/libxvfb-seccomp-compat.so \
+    /usr/local/lib/decepticon-sandbox/decepticon_sandbox/browser/libxvfb-seccomp-compat.so
 RUN python3 -c "import pathlib, sysconfig; pathlib.Path(sysconfig.get_paths()['purelib'], 'decepticon-sandbox.pth').write_text('/usr/local/lib/decepticon-sandbox\n')" \
     && python3 -I -c "import decepticon_sandbox.server, decepticon_sandbox.web, decepticon_sandbox.browser"
 

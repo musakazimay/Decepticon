@@ -8,6 +8,7 @@ checks that the browser daemon is torn down by ``shutdown``.
 
 from __future__ import annotations
 
+import asyncio
 import http.server
 import json
 import os
@@ -309,6 +310,7 @@ def _first_tab_id(tab_list_text: str, *, active: bool) -> str:
             return tab["id"]
     raise AssertionError(f"no tab with active={active} in {tabs}")
 
+
 _CAPTCHA_PAGE = """<!doctype html><html><head><title>Captcha Fixture</title></head><body>
 <div class="cf-turnstile" data-sitekey="0xTURNSTILE" data-action="managed"
      data-callback="onTurnstile"></div>
@@ -381,9 +383,12 @@ def test_chrome_captcha_detect_and_inject(tmp_path: Path, captcha_site: str) -> 
         assert injected["injected"] is True
         assert "cf-turnstile-response" in injected["fields"]
         assert "onTurnstile" in injected["callbacks_called"]
-        assert run(
-            "evaluate", expression="document.getElementById('turnstile-token').textContent"
-        ).text.strip() == "tok-turnstile"
+        assert (
+            run(
+                "evaluate", expression="document.getElementById('turnstile-token').textContent"
+            ).text.strip()
+            == "tok-turnstile"
+        )
 
         injected_v2 = json.loads(
             run(
@@ -395,9 +400,138 @@ def test_chrome_captcha_detect_and_inject(tmp_path: Path, captcha_site: str) -> 
         )
         assert "g-recaptcha-response" in injected_v2["fields"]
         assert "onRecaptcha" in injected_v2["callbacks_called"]
-        assert run(
-            "evaluate", expression="document.getElementById('recaptcha-token').textContent"
-        ).text.strip() == "tok-v2"
+        assert (
+            run(
+                "evaluate", expression="document.getElementById('recaptcha-token').textContent"
+            ).text.strip()
+            == "tok-v2"
+        )
     finally:
         provider.shutdown()
 
+
+def test_chrome_captcha_solve_with_mock_2captcha_end_to_end(
+    tmp_path: Path, captcha_site: str
+) -> None:
+    twocaptcha = pytest.importorskip("decepticon.tools.browser.twocaptcha")
+    httpx = pytest.importorskip("httpx")
+    api_key = "test-2captcha-key-not-real"
+    token = "turnstile-token-e2e-7f3a9c"
+    calls: list[tuple[str, dict]] = []
+    polls = {"count": 0}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            calls.append((self.path, payload))
+            if self.path == "/createTask":
+                response = {"errorId": 0, "taskId": 4242}
+            elif self.path == "/getTaskResult":
+                polls["count"] += 1
+                if polls["count"] == 1:
+                    response = {"errorId": 0, "status": "processing"}
+                else:
+                    response = {
+                        "errorId": 0,
+                        "status": "ready",
+                        "solution": {"token": token},
+                    }
+            else:
+                response = {"errorId": 1, "errorCode": "ERROR_ENDPOINT"}
+            body = json.dumps(response).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args) -> None:  # noqa: A002
+            pass
+
+    class Server(http.server.ThreadingHTTPServer):
+        def handle_error(self, request, client_address) -> None:
+            pass
+
+    server = Server(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    workspace = tmp_path / "workspace"
+    provider = ChromeProvider(workspace)
+    config = twocaptcha.TwoCaptchaConfig(
+        api_key=api_key,
+        api_base=f"http://127.0.0.1:{server.server_address[1]}",
+        timeout_s=10.0,
+        poll_interval_s=0.01,
+    )
+    try:
+        result = provider.invoke(
+            BrowserRequest(
+                "navigate", {"url": f"{captcha_site}/captcha.html", "wait_until": "load"}
+            ).validate()
+        )
+        assert result.ok, result.error
+        detected_result = provider.invoke(BrowserRequest("captcha_detect").validate())
+        assert detected_result.ok, detected_result.error
+        detected = json.loads(detected_result.text)
+        captcha = next(
+            item
+            for item in detected["captchas"]
+            if item["type"] == "turnstile" and item["sitekey"] == "0xTURNSTILE"
+        )
+
+        async def solve() -> str:
+            async with httpx.AsyncClient(trust_env=False, timeout=5.0) as client:
+                return await twocaptcha.solve_captcha_task(config, captcha, client=client)
+
+        solved_token = asyncio.run(solve())
+        assert solved_token == token
+        inject_result = provider.invoke(
+            BrowserRequest(
+                "captcha_inject",
+                {
+                    "type": captcha["type"],
+                    "sitekey": captcha["sitekey"],
+                    "token": solved_token,
+                },
+            ).validate()
+        )
+        assert inject_result.ok, inject_result.error
+        assert api_key not in inject_result.text
+        assert token not in inject_result.text
+        injected = json.loads(inject_result.text)
+        assert injected["injected"] is True
+        assert "cf-turnstile-response" in injected["fields"]
+        assert "onTurnstile" in injected["callbacks_called"]
+        page_token = provider.invoke(
+            BrowserRequest(
+                "evaluate",
+                {"expression": "document.getElementById('turnstile-token').textContent"},
+            ).validate()
+        )
+        assert page_token.ok and page_token.text.strip() == token
+    finally:
+        provider.shutdown()
+        server.shutdown()
+        server.server_close()
+
+    assert [path for path, _payload in calls] == [
+        "/createTask",
+        "/getTaskResult",
+        "/getTaskResult",
+    ]
+    create_payload = calls[0][1]
+    assert create_payload["clientKey"] == api_key
+    assert create_payload["task"] == {
+        "type": "TurnstileTaskProxyless",
+        "websiteURL": f"{captcha_site}/captcha.html",
+        "websiteKey": "0xTURNSTILE",
+        "action": "managed",
+    }
+    assert calls[1][1] == {"clientKey": api_key, "taskId": 4242}
+    logs = "\n".join(
+        path.read_text(encoding="utf-8", errors="replace")
+        for path in workspace.glob(".browser/chrome/*.log")
+    )
+    assert api_key not in logs
+    assert token not in logs

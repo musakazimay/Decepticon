@@ -138,6 +138,22 @@ def _headless() -> bool:
     return value.strip().lower() not in ("0", "false", "no")
 
 
+# Built by containers/sandbox.Dockerfile; see containers/xvfb-seccomp-compat.c.
+XVFB_COMPAT_LIB = Path(__file__).resolve().parents[1] / "libxvfb-seccomp-compat.so"
+
+
+def _xvfb_compat_env(env: dict[str, str]) -> dict[str, str]:
+    """Add the Xvfb Popen compatibility shim when the image provides it."""
+    result = dict(env)
+    if not XVFB_COMPAT_LIB.is_file():
+        return result
+    current = result.get("LD_PRELOAD", "").strip()
+    result["LD_PRELOAD"] = (
+        f"{XVFB_COMPAT_LIB}{os.pathsep}{current}" if current else str(XVFB_COMPAT_LIB)
+    )
+    return result
+
+
 def _log_tail(path: Path, limit: int = 2000) -> str:
     try:
         data = path.read_bytes()
@@ -319,6 +335,7 @@ class ChromeProvider:
                     stdin=subprocess.DEVNULL,
                     stdout=log,
                     stderr=log,
+                    env=_xvfb_compat_env(dict(os.environ)),
                     cwd=str(self.state_dir),
                     **_spawn_kwargs(),
                 )
