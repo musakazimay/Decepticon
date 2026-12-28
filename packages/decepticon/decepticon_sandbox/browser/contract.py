@@ -4,10 +4,10 @@ Shared by the management-side agent tools (``decepticon.tools.browser``) and
 the sandbox-side runner (``python3 -m decepticon_sandbox.browser``). Standard
 library only: this module is copied into the sandbox image.
 
-A provider adapter maps these actions onto its own native interface (Obscura
-MCP, a CLI such as agent-browser, ...). Providers declare the subset they
-implement; an undeclared action fails with ``unsupported_action`` instead of
-being emulated.
+A provider adapter maps these actions onto its own native interface (Chrome +
+Patchright, Obscura MCP, a CLI such as agent-browser, ...). Providers declare
+the subset they implement; an undeclared action fails with
+``unsupported_action`` instead of being emulated.
 """
 
 from __future__ import annotations
@@ -52,7 +52,14 @@ ACTIONS: frozenset[str] = frozenset(
         "pdf",
         "close",
         "capabilities",
+        "captcha_detect",
+        "captcha_inject",
     }
+)
+
+#: Supported captcha widget types for detect/inject actions.
+CAPTCHA_TYPES: frozenset[str] = frozenset(
+    {"turnstile", "recaptcha_v2", "recaptcha_v3", "hcaptcha"}
 )
 
 #: Actions whose ``url`` argument names a network destination.
@@ -84,6 +91,22 @@ class BrowserRequest:
                 not isinstance(url, str) or not url.lower().startswith(("http://", "https://"))
             ):
                 raise BrowserContractError("url must be an absolute http(s) URL")
+        if self.action == "captcha_detect":
+            wanted = self.args.get("type")
+            if wanted is not None and wanted not in CAPTCHA_TYPES:
+                raise BrowserContractError(f"unsupported captcha type: {wanted!r}")
+        if self.action == "captcha_inject":
+            kind = self.args.get("type")
+            if kind not in CAPTCHA_TYPES:
+                raise BrowserContractError(f"unsupported captcha type: {kind!r}")
+            token = self.args.get("token")
+            if not isinstance(token, str) or not token or len(token) > 32_768:
+                raise BrowserContractError("captcha token must be a non-empty bounded string")
+            sitekey = self.args.get("sitekey")
+            if sitekey is not None and (
+                not isinstance(sitekey, str) or not sitekey or len(sitekey) > 1024
+            ):
+                raise BrowserContractError("captcha sitekey must be a non-empty bounded string")
         return self
 
     def to_json(self) -> str:

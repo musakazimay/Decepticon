@@ -14,6 +14,8 @@ dated version section and add a comparison link.
 
 ## [Unreleased]
 
+- Proposed feat\(browser\): add a workspace-local Chrome/Patchright engagement browser provider as the default inside the OpenShell sandbox, plus an opt-in 2Captcha Solver API fallback that injects tokens into the local browser without using a remote browser backend (PR link pending).
+
 - Proposed consolidation of the single root version history under `CHAGELOG.md`, preserving all entries and updating the generator, release guidance and references ([PR #2052](https://github.com/BitterSecurity/Decepticon/pull/2052)).
 
 - test\(release\): qualify legacy placeholder-only proxy route ([PR #2047](https://github.com/BitterSecurity/Decepticon/pull/2047)).

@@ -1017,5 +1017,99 @@
       "type": "object"
     },
     "description": "List the actions the configured browser provider implements."
+  },
+  {
+    "name": "browser_solve_captcha",
+    "action": "solve_captcha",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "anyOf": [
+            {
+              "enum": [
+                "turnstile",
+                "recaptcha_v2",
+                "recaptcha_v3",
+                "hcaptcha"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional captcha widget type; defaults to the first detected widget.",
+          "title": "Type"
+        },
+        "sitekey": {
+          "anyOf": [
+            {
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional sitekey to disambiguate between multiple widgets.",
+          "title": "Sitekey"
+        },
+        "action": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional reCAPTCHA v3/Turnstile page action for the solver task.",
+          "title": "Action"
+        },
+        "min_score": {
+          "anyOf": [
+            {
+              "enum": [
+                0.3,
+                0.7,
+                0.9
+              ],
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional reCAPTCHA v3 minimum score (default 0.9).",
+          "title": "Min Score"
+        },
+        "timeout_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 600,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional 2Captcha polling timeout in seconds (default 180).",
+          "title": "Timeout S"
+        }
+      },
+      "title": "SolveCaptchaArgs",
+      "type": "object"
+    },
+    "description": "Detect a captcha on the current page and, only when the operator enabled the optional 2Captcha Solver API, solve it and inject the token into the local sandbox browser. Never uses a remote browser."
   }
 ]

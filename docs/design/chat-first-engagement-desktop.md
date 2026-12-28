@@ -229,10 +229,11 @@ process, issues an agent tool call or opens an operator view. Revocation stops
 new calls and closes the operator view. It does not delete recorded evidence.
 Changing the RoE invalidates the grant; an installed binary cannot restore it.
 
-The Browser implementation already uses the `obscura` provider inside the
+The Browser implementation already uses the sandbox browser provider (default
+`chrome`/Patchright with `obscura` as an optional alternative) inside the
 sandbox image. Its profile and cookies belong to that work. The browser's
 network requests must pass the same OpenShell egress policy as shell requests.
-Obscura currently allows private-network targets; the Rust browser tool checks
+Both local providers allow private-network targets; the Rust browser tool checks
 URL syntax rather than the target RoE. A live negative test must block denied
 DNS results, redirects, subresources and private targets from the browser
 process before Browser can be `ready`. A saved screenshot or page capture
@@ -416,8 +417,8 @@ binding, Quantum run observation, an explicit Start action and local connection
 setup. Individual Rust work-store and service foundations have merged, with
 Linux and native Windows checks recorded in their PRs. The remaining drafts do
 not change the installed product gate above. The proposed connection setting
-for `obscura` is device-wide. It does not yet provide the work-scoped grant or
-revocation defined here.
+for the browser provider is device-wide. It does not yet provide the work-scoped
+grant or revocation defined here.
 
 ## Source conflicts and outstanding proofs
 

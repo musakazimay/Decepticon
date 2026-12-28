@@ -9,7 +9,7 @@ navigations, redirects, subresources and scripts alike); it is the only network
 scope authority. All output is quarantined (``UNTRUSTED_TOOL_NAMES``).
 
 The provider is selected with ``DECEPTICON_BROWSER_PROVIDER`` (default
-``obscura``; ``none`` removes these tools). See
+``chrome``; ``none`` removes these tools). See
 ``docs/design/browser-providers.md``.
 """
 
@@ -29,6 +29,7 @@ from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, ConfigDict, Field
 
 from decepticon.tools.bash.bash import _workspace_path_from_config, get_sandbox
+from decepticon.tools.browser import twocaptcha
 from decepticon.tools.browser.names import AGENT_BROWSER_TOOL_NAMES
 
 PROVIDER_ENV = "DECEPTICON_BROWSER_PROVIDER"
@@ -72,14 +73,14 @@ def _format(data: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-async def run_browser_action(
+async def _invoke_sandbox_action(
     action: str, args: dict[str, Any], config: RunnableConfig | None
-) -> str:
+) -> tuple[dict[str, Any] | None, str]:
     request = BrowserRequest(action=action, args={k: v for k, v in args.items() if v is not None})
     request.validate()
     sandbox = get_sandbox(config)
     if sandbox is None:
-        return f"[browser {action}] ERROR no_sandbox: no sandbox available"
+        return None, f"[browser {action}] ERROR no_sandbox: no sandbox available"
     workspace = _workspace_path_from_config(config)
     encoded = base64.urlsafe_b64encode(request.to_json().encode()).decode()
     cmd = " ".join(
@@ -100,12 +101,123 @@ async def run_browser_action(
     try:
         result = await asyncio.to_thread(sandbox.execute, cmd, timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - surface transport errors to the agent
-        return f"[browser {action}] ERROR transport: {type(exc).__name__}: {exc}"
+        return None, f"[browser {action}] ERROR transport: {type(exc).__name__}: {exc}"
     data = _last_json(result.output)
     if data is None:
         tail = (result.output or "")[-2000:]
-        return f"[browser {action}] ERROR runner: no result from sandbox runner\n{tail}"
-    return _format(data)
+        return None, f"[browser {action}] ERROR runner: no result from sandbox runner\n{tail}"
+    return data, _format(data)
+
+
+async def run_browser_action(
+    action: str, args: dict[str, Any], config: RunnableConfig | None
+) -> str:
+    _data, rendered = await _invoke_sandbox_action(action, args, config)
+    return rendered
+
+
+def _solve_failure(provider: str, code: str, message: str) -> str:
+    return _format(
+        {
+            "action": "solve_captcha",
+            "provider": provider,
+            "ok": False,
+            "error_code": code,
+            "error": message,
+        }
+    )
+
+
+def _parse_captcha_json(text: str | None) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(text or "{}")
+        if isinstance(parsed, str):
+            parsed = json.loads(parsed)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+async def _solve_captcha(args: dict[str, Any], config: RunnableConfig | None) -> str:
+    provider = selected_provider()
+    try:
+        solver_config = twocaptcha.load_config()
+    except twocaptcha.CaptchaError as exc:
+        return _solve_failure(provider, exc.code, exc.message)
+
+    wanted_type = args.get("type")
+    wanted_sitekey = args.get("sitekey")
+    detect_args = {"type": wanted_type} if wanted_type else {}
+    detect_data, detect_rendered = await _invoke_sandbox_action("captcha_detect", detect_args, config)
+    if detect_data is None:
+        return detect_rendered
+    provider = str(detect_data.get("provider") or provider)
+    if not detect_data.get("ok"):
+        return _solve_failure(
+            provider,
+            str(detect_data.get("error_code") or "error"),
+            str(detect_data.get("error") or ""),
+        )
+    detected = _parse_captcha_json(detect_data.get("text"))
+    if detected is None:
+        return _solve_failure(
+            provider, "captcha_protocol_error", "captcha_detect returned invalid JSON"
+        )
+    selected: dict[str, Any] | None = None
+    for item in detected.get("captchas") or []:
+        if not isinstance(item, dict):
+            continue
+        if wanted_type and item.get("type") != wanted_type:
+            continue
+        if wanted_sitekey and item.get("sitekey") != wanted_sitekey:
+            continue
+        selected = item
+        break
+    if selected is None:
+        return _solve_failure(provider, "captcha_not_found", "no matching captcha widget found on the current page")
+    try:
+        token = await twocaptcha.solve_captcha_task(
+            solver_config,
+            selected,
+            action=args.get("action"),
+            min_score=args.get("min_score"),
+            timeout_s=args.get("timeout_s"),
+        )
+    except twocaptcha.CaptchaError as exc:
+        return _solve_failure(provider, exc.code, exc.message)
+
+    inject_args = {
+        "type": selected.get("type"),
+        "sitekey": selected.get("sitekey"),
+        "token": token,
+    }
+    inject_data, inject_rendered = await _invoke_sandbox_action("captcha_inject", inject_args, config)
+    if inject_data is None:
+        return inject_rendered
+    if not inject_data.get("ok"):
+        return _solve_failure(
+            provider,
+            str(inject_data.get("error_code") or "error"),
+            str(inject_data.get("error") or ""),
+        )
+    injected = _parse_captcha_json(inject_data.get("text")) or {}
+    summary = {
+        "solved": True,
+        "type": selected.get("type"),
+        "sitekey": selected.get("sitekey"),
+        "page_url": selected.get("page_url"),
+        "fields": injected.get("fields", []),
+        "callbacks_called": injected.get("callbacks_called", []),
+        "callback_errors": injected.get("callback_errors", []),
+    }
+    return _format(
+        {
+            "action": "solve_captcha",
+            "provider": provider,
+            "ok": True,
+            "text": json.dumps(summary),
+        }
+    )
 
 
 # ── argument schemas ────────────────────────────────────────────────────
@@ -236,6 +348,35 @@ class PdfArgs(_Args):
     print_background: bool | None = None
 
 
+class SolveCaptchaArgs(_Args):
+    type: Literal["turnstile", "recaptcha_v2", "recaptcha_v3", "hcaptcha"] | None = Field(
+        default=None,
+        description="Optional captcha widget type; defaults to the first detected widget.",
+    )
+    sitekey: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=1024,
+        description="Optional sitekey to disambiguate between multiple widgets.",
+    )
+    action: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=256,
+        description="Optional reCAPTCHA v3/Turnstile page action for the solver task.",
+    )
+    min_score: Literal[0.3, 0.7, 0.9] | None = Field(
+        default=None,
+        description="Optional reCAPTCHA v3 minimum score (default 0.9).",
+    )
+    timeout_s: float | None = Field(
+        default=None,
+        gt=0,
+        le=600,
+        description="Optional 2Captcha polling timeout in seconds (default 180).",
+    )
+
+
 # (tool name, contract action, schema, description)
 _SPECS: list[tuple[str, str, type[_Args], str]] = [
     (
@@ -331,12 +472,20 @@ _SPECS: list[tuple[str, str, type[_Args], str]] = [
         NoArgs,
         "List the actions the configured browser provider implements.",
     ),
+    (
+        "browser_solve_captcha",
+        "solve_captcha",
+        SolveCaptchaArgs,
+        "Detect a captcha on the current page and, only when the operator enabled the optional 2Captcha Solver API, solve it and inject the token into the local sandbox browser. Never uses a remote browser.",
+    ),
 ]
 
 
 def _make_tool(name: str, action: str, schema: type[_Args], description: str) -> BaseTool:
     async def _run(config: RunnableConfig, **kwargs: Any) -> str:
         payload = schema(**kwargs).model_dump(exclude_none=True)
+        if action == "solve_captcha":
+            return await _solve_captcha(payload, config)
         return await run_browser_action(action, payload, config)
 
     return StructuredTool.from_function(

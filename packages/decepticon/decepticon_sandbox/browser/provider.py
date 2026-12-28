@@ -23,10 +23,11 @@ from typing import Protocol, runtime_checkable
 
 from decepticon_sandbox.browser.contract import BrowserRequest, BrowserResult
 
-DEFAULT_PROVIDER = "obscura"
+DEFAULT_PROVIDER = "chrome"
 ENTRY_POINT_GROUP = "decepticon.browser_providers"
 
 _BUILTIN: dict[str, str] = {
+    "chrome": "decepticon_sandbox.browser.providers.chrome:ChromeProvider",
     "obscura": "decepticon_sandbox.browser.providers.obscura:ObscuraProvider",
 }
 

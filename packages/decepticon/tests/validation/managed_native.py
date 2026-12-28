@@ -48,7 +48,7 @@ def main():
     parser.add_argument(
         "--agent-browser",
         action="store_true",
-        help="Qualify the agent browser_* tool path with the image's provider (Obscura)",
+        help="Qualify the agent browser_* tool path with the image's default provider (Chrome)",
     )
     args = parser.parse_args()
     if not re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", args.endpoint):
@@ -350,7 +350,7 @@ def main():
             assert "] ERROR" in observations["outOfScopeNavigate"]
             assert hits.get("agentBrowserAllowed", 0) >= 1 and hits["denied"] == 0
             checks["agentBrowser"] = {
-                "provider": "obscura",
+                "provider": os.environ.get("DECEPTICON_BROWSER_PROVIDER", "chrome"),
                 "inScopeNavigation": True,
                 "pageScriptEgressDenied": True,
                 "outOfScopeNavigationDenied": True,

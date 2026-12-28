@@ -92,8 +92,10 @@ RUN set -eu; \
     ls -la /out
 
 # ── Obscura browser provider build stage (docs/design/browser-providers.md) ──
-# Obscura (Apache-2.0, https://github.com/h4ckf0r0day/obscura) is the default
-# provider behind the agent browser tools. Upstream release archives carry no
+# Obscura (Apache-2.0, https://github.com/h4ckf0r0day/obscura) is an optional
+# headless alternative provider behind the agent browser tools; local
+# Chrome/Chromium (Patchright) is the default provider. Upstream release
+# archives carry no
 # checksums or signatures, so the binary is built here from an exact commit:
 # the fetched HEAD must equal OBSCURA_COMMIT and Cargo.lock is enforced
 # (--locked). The `render` feature provides screenshots/PDF. The `stealth`
@@ -325,12 +327,15 @@ RUN pip3 install --break-system-packages --no-cache-dir --ignore-installed \
 # install does not resolve the stealth plugin's nested evasion deps. node/npm
 # are already installed above.
 #
-# Browser binary: use Kali's system Chromium. `playwright install --with-deps`
-# is NOT used — its hardcoded Debian font/xvfb apt list (fonts-liberation,
-# xvfb, …) does not exist in the Kali repos and fails the build. apt installs
-# Chromium WITH its runtime libs resolved by the distro; the templates launch it
-# via executablePath (INSANE_CHROMIUM_PATH). Headless by default (no X server);
-# INSANE_HEADLESS=0 + xvfb is the headful path for headless-detecting WAFs.
+# Browser binary: use Kali's system Chromium, plus Xvfb for the default
+# headful engagement browser provider. `playwright install --with-deps` is NOT
+# used — its hardcoded Debian font/xvfb apt list (fonts-liberation, xvfb, …)
+# does not exist in the Kali repos and fails the build. apt installs Chromium
+# WITH its runtime libs resolved by the distro; the templates launch it via
+# executablePath (INSANE_CHROMIUM_PATH). The web template remains headless by
+# default (no X server); INSANE_HEADLESS=0 + xvfb is its headful path. The
+# engagement Chrome provider runs headful by default under Xvfb unless
+# DECEPTICON_CHROME_HEADLESS=1.
 #
 # Gated by a build ARG so lean builds (CI / release-verify) stay ~1 GB
 # lighter; enable explicitly with:
@@ -345,9 +350,9 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=sandbox-apt-cache
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked,id=sandbox-apt-lists \
     if [ "$INSTALL_BROWSER" = "true" ]; then \
         apt-get update && \
-        apt-get install -y --no-install-recommends chromium ; \
+        apt-get install -y --no-install-recommends chromium xvfb fonts-liberation ; \
     else \
-        echo "INSTALL_BROWSER=false — skipping Chromium (~1 GB)" ; \
+        echo "INSTALL_BROWSER=false — skipping Chromium + Xvfb + fonts (~1 GB)" ; \
     fi
 ENV INSANE_CHROMIUM_PATH=/usr/bin/chromium
 
@@ -402,9 +407,10 @@ COPY packages/decepticon/decepticon_sandbox /usr/local/lib/decepticon-sandbox/de
 RUN python3 -c "import pathlib, sysconfig; pathlib.Path(sysconfig.get_paths()['purelib'], 'decepticon-sandbox.pth').write_text('/usr/local/lib/decepticon-sandbox\n')" \
     && python3 -I -c "import decepticon_sandbox.server, decepticon_sandbox.web, decepticon_sandbox.browser"
 
-# Install the Playwright templates' node deps LOCALLY (in their own dir) so the
-# stealth plugin's full nested evasion tree (incl. user-preferences) resolves —
-# a global install + NODE_PATH does not. The executor shells `node` here, so node
+# Install the Playwright/Patchright templates' node deps LOCALLY (in their own
+# dir) so the stealth plugin's full nested evasion tree (incl. user-preferences)
+# resolves — a global install + NODE_PATH does not. The executor and the Chrome
+# browser provider set NODE_PATH/require resolution to this dir, so node
 # resolves require() from templates/node_modules.
 RUN cd /usr/local/lib/decepticon-sandbox/decepticon_sandbox/web/templates \
     && npm install --no-fund --no-audit --omit=optional \

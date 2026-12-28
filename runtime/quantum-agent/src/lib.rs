@@ -56,6 +56,7 @@ pub mod step_budget;
 pub mod subagent_transcript;
 pub mod time_window;
 pub(crate) mod tool_call_ids;
+pub(crate) mod twocaptcha;
 pub mod untrusted_output;
 pub mod verification;
 pub mod web;

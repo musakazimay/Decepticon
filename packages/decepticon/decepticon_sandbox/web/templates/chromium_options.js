@@ -4,7 +4,8 @@ const fs = require('fs');
 // Prefer an explicit operator path, then the system binary shipped in the
 // sandbox. Outside that image, retain the existing real-Chrome channel.
 function chromiumOptions() {
-  const executable = process.env.INSANE_CHROMIUM_PATH ||
+  const executable = process.env.DECEPTICON_CHROME_BIN ||
+    process.env.INSANE_CHROMIUM_PATH ||
     (fs.existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : null);
   return {
     ...(executable ? { executablePath: executable } : { channel: 'chrome' }),

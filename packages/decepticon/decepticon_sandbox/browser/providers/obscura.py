@@ -20,6 +20,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -32,7 +33,12 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from decepticon_sandbox.browser.contract import Artifact, BrowserRequest, BrowserResult
+from decepticon_sandbox.browser.contract import (
+    CAPTCHA_TYPES,
+    Artifact,
+    BrowserRequest,
+    BrowserResult,
+)
 
 NAME = "obscura"
 BINARY_ENV = "DECEPTICON_OBSCURA_BIN"
@@ -77,6 +83,225 @@ def _wait(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             "timeout": int(timeout_s * 1000),
         }
     raise ObscuraError("invalid_request", "wait needs one of `selector`, `text` or `function`")
+
+
+
+_CAPTCHA_DETECT_JS = r"""
+(() => {
+  const wantedType = __WANTED__;
+  const scripts = Array.from(document.scripts).map((script) => script.src || '');
+  const frames = Array.from(document.querySelectorAll('iframe')).map((frame) => frame.src || '');
+  const hasScript = (pattern) => scripts.some((src) => pattern.test(src));
+  const hasFrame = (pattern) => frames.some((src) => pattern.test(src));
+  const captchas = [];
+  const seen = new Set();
+  const add = (type, element, extra) => {
+    if (wantedType && type !== wantedType) return;
+    const sitekey = (extra && extra.sitekey) ||
+      (element && element.getAttribute ? element.getAttribute('data-sitekey') : '') || '';
+    if (!sitekey) return;
+    const elementId = element && element.id ? element.id : '';
+    const key = `${type}:${sitekey}:${elementId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const info = { type, sitekey, page_url: location.href, title: document.title };
+    if (element && element.getAttribute) {
+      const callback = element.getAttribute('data-callback');
+      if (callback) info.callback = callback;
+      const action = element.getAttribute('data-action');
+      if (action) info.action = action;
+      const cdata = element.getAttribute('data-cdata');
+      if (cdata) info.cdata = cdata;
+      const pagedata = element.getAttribute('data-pagedata');
+      if (pagedata) info.pagedata = pagedata;
+      if ((element.getAttribute('data-size') || '').toLowerCase() === 'invisible') info.is_invisible = true;
+    }
+    if (extra) {
+      if (extra.callback && !info.callback) info.callback = extra.callback;
+      if (extra.action && !info.action) info.action = extra.action;
+      if (extra.cdata && !info.cdata) info.cdata = extra.cdata;
+      if (extra.pagedata && !info.pagedata) info.pagedata = extra.pagedata;
+      if (extra.is_invisible) info.is_invisible = true;
+      if (extra.is_enterprise) info.is_enterprise = true;
+    }
+    captchas.push(info);
+  };
+  for (const el of document.querySelectorAll('.cf-turnstile[data-sitekey], [data-sitekey][class*="turnstile"], [data-sitekey][id*="turnstile"]')) {
+    add('turnstile', el);
+  }
+  const recaptchaScripts = scripts.filter((src) => /recaptcha\/(api|enterprise)\.js/.test(src));
+  for (const el of document.querySelectorAll('.g-recaptcha[data-sitekey], [data-sitekey][id^="g-recaptcha"], [data-sitekey][id*="recaptcha"]')) {
+    const text = `${(el.className && String(el.className)) || ''} ${el.id || ''}`;
+    const action = el.getAttribute('data-action');
+    const renderedV3 = recaptchaScripts.some((src) => /[?&]render=/.test(src)) && !/g-recaptcha/i.test(text);
+    add(action || renderedV3 ? 'recaptcha_v3' : 'recaptcha_v2', el, {
+      is_enterprise: scripts.some((src) => /recaptcha\/enterprise\.js/.test(src)),
+    });
+  }
+  for (const src of recaptchaScripts) {
+    try {
+      const url = new URL(src, location.href);
+      const sitekey = url.searchParams.get('render');
+      if (sitekey && sitekey !== 'explicit') {
+        add('recaptcha_v3', null, {
+          sitekey,
+          is_enterprise: /recaptcha\/enterprise\.js/.test(src),
+        });
+      }
+    } catch (_error) { /* ignore malformed script URL */ }
+  }
+  for (const el of document.querySelectorAll('.h-captcha[data-sitekey], [data-sitekey][class*="h-captcha"], [data-sitekey][id*="hcaptcha"]')) {
+    add('hcaptcha', el);
+  }
+  for (const el of document.querySelectorAll('[data-sitekey]')) {
+    const sitekey = el.getAttribute('data-sitekey');
+    if (!sitekey) continue;
+    const text = `${(el.className && String(el.className)) || ''} ${el.id || ''}`;
+    if (/hcaptcha/i.test(text) || hasScript(/hcaptcha\.com/i) || hasFrame(/hcaptcha\.com/i)) add('hcaptcha', el);
+    else if (/turnstile/i.test(text) || hasScript(/challenges\.cloudflare\.com\/turnstile/i) || hasFrame(/challenges\.cloudflare\.com/i)) add('turnstile', el);
+    else if (hasScript(/recaptcha/i) || hasFrame(/recaptcha/i)) {
+      const action = el.getAttribute('data-action');
+      const renderedV3 = recaptchaScripts.some((src) => /[?&]render=/.test(src)) && !/g-recaptcha/i.test(text);
+      add(action || renderedV3 ? 'recaptcha_v3' : 'recaptcha_v2', el);
+    }
+  }
+  const fieldNames = Array.from(document.querySelectorAll(
+    'textarea[name="g-recaptcha-response"], input[name="g-recaptcha-response"], ' +
+    'textarea[name="cf-turnstile-response"], input[name="cf-turnstile-response"], ' +
+    'textarea[name="h-captcha-response"], input[name="h-captcha-response"]'
+  )).map((field) => field.getAttribute('name')).filter(Boolean);
+  return JSON.stringify({
+    found: captchas.length > 0,
+    page_url: location.href,
+    response_fields: Array.from(new Set(fieldNames)),
+    captchas,
+    captcha: captchas[0] || null,
+  });
+})()
+"""
+
+_CAPTCHA_INJECT_JS = r"""
+(() => {
+  const captchaType = __TYPE__;
+  const captchaToken = __TOKEN__;
+  const wantedSitekey = __SITEKEY__;
+  const fieldNames = {
+    turnstile: ['cf-turnstile-response', 'g-recaptcha-response'],
+    recaptcha_v2: ['g-recaptcha-response'],
+    recaptcha_v3: ['g-recaptcha-response'],
+    hcaptcha: ['h-captcha-response', 'g-recaptcha-response'],
+  }[captchaType] || [];
+  const widgetSelectors = {
+    turnstile: '.cf-turnstile[data-sitekey], [data-sitekey][class*="turnstile"], [data-sitekey][id*="turnstile"]',
+    recaptcha_v2: '.g-recaptcha[data-sitekey], [data-sitekey][id^="g-recaptcha"], [data-sitekey][id*="recaptcha"]',
+    recaptcha_v3: '.g-recaptcha[data-sitekey], [data-sitekey][id^="g-recaptcha"], [data-sitekey][id*="recaptcha"]',
+    hcaptcha: '.h-captcha[data-sitekey], [data-sitekey][class*="h-captcha"], [data-sitekey][id*="hcaptcha"]',
+  }[captchaType] || '[data-sitekey]';
+  let widget = null;
+  for (const el of document.querySelectorAll(widgetSelectors)) {
+    if (!wantedSitekey || el.getAttribute('data-sitekey') === wantedSitekey) {
+      widget = el;
+      break;
+    }
+  }
+  if (!widget && wantedSitekey) {
+    for (const el of document.querySelectorAll('[data-sitekey]')) {
+      if (el.getAttribute('data-sitekey') === wantedSitekey) {
+        widget = el;
+        break;
+      }
+    }
+  }
+  const setFieldValue = (field) => {
+    const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value');
+    if (descriptor && descriptor.set) descriptor.set.call(field, captchaToken);
+    else field.value = captchaToken;
+    field.setAttribute('value', captchaToken);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const injectedFields = [];
+  const parent = widget && widget.parentElement ? widget.parentElement : document.body;
+  for (const name of fieldNames) {
+    let field = document.querySelector(`textarea[name="${name}"], input[name="${name}"]`);
+    if (!field) {
+      field = document.createElement('textarea');
+      field.name = name;
+      field.id = name;
+      field.style.display = 'none';
+      parent.appendChild(field);
+    }
+    setFieldValue(field);
+    injectedFields.push(name);
+  }
+  const callbackNames = [];
+  const addCallback = (name) => {
+    if (typeof name === 'string' && name && !callbackNames.includes(name)) callbackNames.push(name);
+  };
+  if (widget) addCallback(widget.getAttribute('data-callback'));
+  if (captchaType === 'turnstile') {
+    addCallback('tsCallback');
+    addCallback('onTurnstileSuccess');
+  }
+  const callbacksCalled = [];
+  const callbackErrors = [];
+  for (const name of callbackNames) {
+    try {
+      const callback = window[name];
+      if (typeof callback === 'function') {
+        callback(captchaToken);
+        callbacksCalled.push(name);
+      }
+    } catch (error) {
+      callbackErrors.push(`${name}: ${error && error.message ? error.message : String(error)}`);
+    }
+  }
+  return JSON.stringify({
+    injected: true,
+    type: captchaType,
+    page_url: location.href,
+    fields: injectedFields,
+    callbacks_called: callbacksCalled,
+    callback_errors: callbackErrors,
+  });
+})()
+"""
+
+
+def _captcha_evaluate(expression: str) -> tuple[str, dict[str, Any]]:
+    return "browser_evaluate", {"expression": expression, "timeoutMs": 30000}
+
+
+def _fill_template(template: str, values: dict[str, Any]) -> str:
+    pattern = re.compile("|".join(re.escape(key) for key in values))
+    return pattern.sub(lambda match: json.dumps(values[match.group(0)]), template)
+
+
+def _captcha_detect(a: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    wanted = a.get("type")
+    if wanted is not None and wanted not in CAPTCHA_TYPES:
+        raise ObscuraError("invalid_request", f"unsupported captcha type: {wanted!r}")
+    expression = _fill_template(_CAPTCHA_DETECT_JS, {"__WANTED__": wanted})
+    return _captcha_evaluate(expression)
+
+
+def _captcha_inject(a: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    kind = a.get("type")
+    if kind not in CAPTCHA_TYPES:
+        raise ObscuraError("invalid_request", f"unsupported captcha type: {kind!r}")
+    token = a.get("token")
+    if not isinstance(token, str) or not token or len(token) > 32_768:
+        raise ObscuraError("invalid_request", "captcha token must be a non-empty bounded string")
+    sitekey = a.get("sitekey")
+    if sitekey is not None and (
+        not isinstance(sitekey, str) or not sitekey or len(sitekey) > 1024
+    ):
+        raise ObscuraError("invalid_request", "captcha sitekey must be a non-empty bounded string")
+    expression = _fill_template(
+        _CAPTCHA_INJECT_JS,
+        {"__TYPE__": kind, "__TOKEN__": token, "__SITEKEY__": sitekey or ""},
+    )
+    return _captcha_evaluate(expression)
 
 
 # action -> (MCP tool name, argument mapper)
@@ -126,6 +351,8 @@ _MAP: dict[str, Callable[[dict[str, Any]], tuple[str, dict[str, Any]]]] = {
     "screenshot": lambda a: ("browser_screenshot", _pick(a, "width", "height")),
     "pdf": lambda a: ("browser_pdf", _pick(a, "landscape", "print_background")),
     "close": lambda a: ("browser_close", {}),
+    "captcha_detect": _captcha_detect,
+    "captcha_inject": _captcha_inject,
 }
 
 _LOCAL_ACTIONS = frozenset({"capabilities", "storage_export", "storage_import"})

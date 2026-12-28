@@ -37,5 +37,6 @@ AGENT_BROWSER_TOOL_NAMES: frozenset[str] = frozenset(
         "browser_pdf",
         "browser_close",
         "browser_capabilities",
+        "browser_solve_captcha",
     }
 )

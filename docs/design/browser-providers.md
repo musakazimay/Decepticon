@@ -1,6 +1,6 @@
 # Design: replaceable engagement browser providers
 
-Status: implemented (first provider: Obscura) · Baseline: `main` @ `bdb1016`
+Status: implemented (providers: Chrome/Patchright default, Obscura alternative) · Baseline: `main` @ `bdb1016`
 
 ## Problem
 
@@ -19,28 +19,31 @@ provider adapters that run **inside the engagement sandbox**.
 
 ```
 langgraph (provider-neutral)                    engagement sandbox (OpenShell policy)
- browser_* typed tools ──sandbox.execute──▶  python3 -I /usr/local/lib/decepticon-sandbox/decepticon/sandbox_browser/__main__.py call
- untrusted-output quarantine                   └ provider adapter (obscura | <entry point>)
-                                                    └ obscura mcp --http 127.0.0.1:<port>
+ browser_* typed tools -> sandbox.execute -> python3 -I -m decepticon_sandbox.browser call
+ untrusted-output quarantine                   └ provider adapter (chrome | obscura | <entry point>)
+                                                    ├ Chrome + Patchright (headful under Xvfb)
+                                                    └ obscura mcp --http 127.0.0.1:<port> (optional)
 ```
 
-* **Contract** — `decepticon/sandbox_browser/contract.py` defines the action
+* **Contract** — `decepticon_sandbox/browser/contract.py` defines the action
   set (navigate, snapshot with element refs, click/fill/type by ref or
   selector, forms, wait, evaluate, network/console lists, cookies, storage
-  export/import, tabs, screenshot/PDF, close, capabilities) and the result
+  export/import, tabs, screenshot/PDF, close, capabilities, captcha detect/inject)
+  and the result
   shape. It is standard-library only and shared by both sides.
-* **Provider interface** — `sandbox_browser/provider.py`:
+* **Provider interface** — `decepticon_sandbox/browser/provider.py`:
   `capabilities() -> frozenset[str]`, `invoke(request) -> BrowserResult`,
   `shutdown()`. Actions a provider does not declare fail with
   `unsupported_action`; nothing is emulated.
-* **Selection** — `DECEPTICON_BROWSER_PROVIDER` on the langgraph service
-  (default `obscura`). `none` removes the tools. Built-ins live in
-  `provider._BUILTIN`; external providers register a factory
-  `(workspace: Path) -> BrowserProvider` under the
+* **Selection** — `DECEPTICON_BROWSER_PROVIDER` on the langgraph/Quantum
+  service (default `chrome`). `none` removes the tools. Built-ins live in
+  `provider._BUILTIN` (`chrome`, `obscura`); external providers register a
+  factory `(workspace: Path) -> BrowserProvider` under the
   `decepticon.browser_providers` entry-point group and must be importable in
   the sandbox image.
-* **Agent surface** — `tools/browser/agent_tools.py` exposes 33 typed
-  `browser_*` tools (names in `tools/browser/names.py`), bound to `recon`,
+* **Agent surface** — `tools/browser/agent_tools.py` exposes 34 typed
+  `browser_*` tools (names in `tools/browser/names.py`, including the opt-in
+  `browser_solve_captcha` orchestration), bound to `recon`,
   `osint_operator`, `exploit` and `verifier`. The orchestrator keeps
   `tools=[]`. Screenshots/PDFs are written to
   `<workspace>/evidence/browser/` and returned as path + sha256, not base64.
@@ -57,15 +60,99 @@ The browser runs in the sandbox, so the OpenShell network policy compiled
 from `plan/roe.json` (`middleware/policy_compiler.py`) applies to every
 connection it opens — top-level navigation, redirects, subresources, `fetch`
 and form posts — exactly like `curl` or `nmap` in the same sandbox. The
-default rule binaries glob `**` covers the provider binary; operators who
-narrow `DECEPTICON_OPENSHELL_ROE_BINARIES` must include it
-(`/usr/local/bin/obscura`). There is no separate application-layer scope
-check for browser URLs; all browser output is quarantined
-(`UNTRUSTED_TOOL_NAMES`). Providers must not route traffic to a
-browser hosted outside the sandbox: that traffic would leave the policy
-boundary.
+default rule binaries glob `**` covers the provider binaries; operators who
+narrow `DECEPTICON_OPENSHELL_ROE_BINARIES` must include them:
 
-## Obscura provider
+* `chrome`: `/usr/bin/node` (loopback daemon) and `/usr/bin/chromium` (or the
+  configured `DECEPTICON_CHROME_BIN`). Xvfb needs no network capability.
+* `obscura`: `/usr/local/bin/obscura`.
+
+There is no separate application-layer scope check for browser URLs; all
+browser output is quarantined (`UNTRUSTED_TOOL_NAMES`). Providers must not
+route traffic to a browser hosted outside the sandbox: that traffic would
+leave the policy boundary. For that reason remote browser APIs — including
+the 2Captcha Browser API — are not built-in providers and are never the
+default. Only local Chrome/Patchright and the local Obscura server run inside
+the engagement policy. An operator may still choose the external 2Captcha
+Solver API explicitly as a last-resort fallback; it never opens target pages
+or drives a remote browser. The management service sends only captcha
+metadata (type, sitekey, page URL, optional action/data) to
+`api.2captcha.com` and injects the returned token into the local sandbox
+browser through `captcha_inject`. Because that outbound call runs on the
+management host, it is outside the sandbox OpenShell policy; it is disabled
+by default and never an automatic escalation path.
+
+## Chrome provider (default)
+
+The `chrome` provider drives a workspace-local real Chrome/Chromium browser
+through [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright),
+falling back to plain Playwright only when Patchright is absent. A Node
+daemon (`decepticon_sandbox/browser/chrome_server.js`) owns one persistent
+context per engagement workspace with:
+
+* `launchPersistentContext` using a per-workspace profile under
+  `<workspace>/.browser/chrome/profile` (owner-only);
+* headful by default (`headless: false`, `viewport: null` / `no_viewport`) so
+  the sandbox runs a real window under Xvfb (or an existing `DISPLAY`/VNC).
+  `DECEPTICON_CHROME_HEADLESS=1` is the explicit headless opt-in;
+* no custom user-agent, extra HTTP headers, fingerprint or stealth plugin
+  injection; system Chromium is selected with `DECEPTICON_CHROME_BIN`,
+  `INSANE_CHROMIUM_PATH`, or `/usr/bin/chromium` (real Chrome channel
+  fallback outside the image);
+* OpenShell-compatible `--no-sandbox --disable-dev-shm-usage --no-zygote`
+  flags from `web/templates/chromium_options.js`; the daemon listens only on
+  `127.0.0.1` with a random bearer token and stores its state in
+  `<workspace>/.browser/chrome/server.json` (0600). The token is removed from
+  the browser process environment before launch;
+* a single fresh `about:blank` startup page is reused; restored/navigated
+  profile pages are closed on daemon start so no hidden target request runs
+  before the agent navigates.
+
+The daemon implements all 34 contract actions (including `captcha_detect`
+and `captcha_inject`), writes screenshot/PDF
+artifacts under `<workspace>/evidence/browser/`, exports/imports cookies and
+localStorage to `<workspace>/.browser/storage/`, and tears down its browser and
+Xvfb process tree on `shutdown` or `SIGTERM`. It adds no URL allow/deny list:
+every browser connection remains subject to the OpenShell RoE policy.
+
+Patchright's stealth patches disable the Chrome Console API (its documented
+tradeoff to avoid a CDP leak), so `console_list` returns an empty list while
+Patchright is active; the plain Playwright fallback captures console entries.
+`network_list` works under both. Do not re-enable Runtime console instrumentation
+on top of Patchright: that would reintroduce the detection leak it avoids.
+
+## Optional 2Captcha Solver API
+
+`browser_solve_captcha` is an explicit, operator-enabled fallback for target
+pages protected by a captcha widget. It is orchestrated on the management
+side (Python agent tools and the Rust Quantum runtime) and uses only the
+2Captcha Solver API JSON endpoints `createTask` and `getTaskResult`:
+
+1. The sandbox runs `captcha_detect` in the engagement-local browser. It
+   reports the widget type, sitekey, page URL and optional Turnstile/reCAPTCHA
+   attributes; no page content leaves the sandbox.
+2. When `DECEPTICON_2CAPTCHA_ENABLED` is truthy and
+   `DECEPTICON_2CAPTCHA_API_KEY` is set on the langgraph/Quantum service, the
+   management process submits the matching proxyless task
+   (`TurnstileTaskProxyless`, `RecaptchaV2TaskProxyless`,
+   `RecaptchaV3TaskProxyless` with `minScore`, or `HCaptchaTaskProxyless`) and
+   polls until ready or the bounded timeout expires.
+3. The token is passed back to the sandbox as `captcha_inject`, which fills
+   the provider's response field(s) and calls the widget callback(s) in the
+   local page. The agent output reports only fields/callbacks metadata, never
+   the token or API key.
+
+`DECEPTICON_2CAPTCHA_ENABLED` defaults to off; without it the tool fails
+closed with `captcha_disabled` before contacting the sandbox or 2Captcha.
+Other bounds are `DECEPTICON_2CAPTCHA_API_BASE`
+(default `https://api.2captcha.com`), `DECEPTICON_2CAPTCHA_TIMEOUT_S`
+(default 180, max 600) and `DECEPTICON_2CAPTCHA_POLL_INTERVAL_S`
+(default 5). The API key stays in the management service environment and is
+never written to the sandbox, workspace, logs or tool output. The 2Captcha
+Browser API is intentionally not implemented: the target page is only ever
+opened by the sandbox-local browser under the compiled RoE policy.
+
+## Obscura provider (optional alternative)
 
 [Obscura](https://github.com/h4ckf0r0day/obscura) (Apache-2.0) is a Rust
 headless browser with V8. The sandbox image builds it from an exact commit
@@ -82,12 +169,12 @@ so no proxy configuration is needed (measured, see Verification); if a
 runtime injects proxy variables, the adapter passes them to `--proxy`. The
 loopback control channel never uses a proxy.
 
-The runner is executed as an isolated script from the immutable image
-bundle (`python3 -I /usr/local/lib/decepticon-sandbox/.../__main__.py`):
-managed OpenShell sessions do not inherit the image `PYTHONPATH` or
-`DECEPTICON_SKIP_BOOT`, and `-I` keeps workspace files from shadowing
-imports. In script mode the runner sets `DECEPTICON_SKIP_BOOT=1` itself
-because the sandbox ships only part of the `decepticon` package.
+The runner is executed as an isolated module
+(`python3 -I -m decepticon_sandbox.browser`): managed OpenShell sessions do
+not inherit the image `PYTHONPATH` or `DECEPTICON_SKIP_BOOT`, and `-I` keeps
+workspace files from shadowing imports. The sandbox image registers the
+immutable runtime bundle under `/usr/local/lib/decepticon-sandbox` with a
+`.pth` file.
 
 Known engine limits relevant to findings (verify with another method before
 reporting): `alert`/`confirm`/`prompt` are no-ops and raise no dialog events;
@@ -116,7 +203,10 @@ owned-browser-v1 path are unchanged in this slice.
 
 ## Verification
 
-* `tests/unit/sandbox_browser/`, `tests/unit/tools/test_agent_browser_tools.py`
+* `tests/unit/sandbox_browser/`, `tests/unit/tools/test_agent_browser_tools.py`,
+  `tests/unit/tools/test_twocaptcha.py`
+* `tests/integration/test_sandbox_browser_chrome.py` — real Chrome/Patchright
+  round trip against a loopback fixture (skips without Node/Chrome/modules).
 * `tests/integration/test_sandbox_browser_obscura.py` — real Obscura round
   trip against a loopback fixture (skips without the binary).
 * [Native OpenShell measurement](../verification/agent-browser-obscura-openshell-20261112.md)

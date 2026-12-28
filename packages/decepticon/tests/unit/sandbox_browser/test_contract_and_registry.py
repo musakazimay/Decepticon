@@ -19,6 +19,10 @@ from decepticon_sandbox.browser.contract import (
     BrowserRequest,
     BrowserResult,
 )
+from decepticon_sandbox.browser.providers.chrome import (
+    CAPABILITIES as CHROME_CAPABILITIES,
+)
+from decepticon_sandbox.browser.providers.chrome import ChromeProvider
 from decepticon_sandbox.browser.providers.obscura import CAPABILITIES, ObscuraProvider
 
 
@@ -47,6 +51,45 @@ def test_request_rejects_invalid(raw: str) -> None:
         BrowserRequest.from_json(raw)
 
 
+def test_captcha_detect_and_inject_requests_validate() -> None:
+    assert BrowserRequest.from_json('{"action":"captcha_detect","args":{}}').validate()
+    assert BrowserRequest.from_json(
+        '{"action":"captcha_detect","args":{"type":"turnstile"}}'
+    ).validate()
+    assert BrowserRequest.from_json(
+        '{"action":"captcha_inject","args":{"type":"recaptcha_v2","token":"tok"}}'
+    ).validate()
+    assert BrowserRequest.from_json(
+        '{"action":"captcha_inject","args":{"type":"hcaptcha","sitekey":"sk","token":"tok"}}'
+    ).validate()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"action":"captcha_detect","args":{"type":"geetest"}}',
+        '{"action":"captcha_inject","args":{"type":"geetest","token":"tok"}}',
+        '{"action":"captcha_inject","args":{"type":"turnstile"}}',
+        '{"action":"captcha_inject","args":{"type":"turnstile","token":""}}',
+        '{"action":"captcha_inject","args":{"type":"turnstile","token":123}}',
+        json.dumps(
+            {"action": "captcha_inject", "args": {"type": "turnstile", "token": "x" * 32_769}}
+        ),
+        '{"action":"captcha_inject","args":{"type":"turnstile","token":"tok","sitekey":""}}',
+        '{"action":"captcha_inject","args":{"type":"turnstile","token":"tok","sitekey":7}}',
+        json.dumps(
+            {
+                "action": "captcha_inject",
+                "args": {"type": "turnstile", "token": "tok", "sitekey": "k" * 1025},
+            }
+        ),
+    ],
+)
+def test_captcha_requests_reject_invalid(raw: str) -> None:
+    with pytest.raises(BrowserContractError):
+        BrowserRequest.from_json(raw)
+
+
 def test_result_truncates_text() -> None:
     data = json.loads(
         BrowserResult(ok=True, action="markdown", provider="p", text="x" * 50_000).to_json()
@@ -60,10 +103,41 @@ def test_obscura_declares_only_contract_actions() -> None:
     assert CAPABILITIES == ACTIONS  # obscura implements the whole contract today
 
 
+def test_chrome_declares_only_contract_actions() -> None:
+    assert CHROME_CAPABILITIES <= ACTIONS
+    assert CHROME_CAPABILITIES == ACTIONS
+
+
+def test_chrome_server_implements_every_contract_action() -> None:
+    script = (
+        Path(__file__).resolve().parents[3] / "decepticon_sandbox" / "browser" / "chrome_server.js"
+    ).read_text(encoding="utf-8")
+    for action in ACTIONS:
+        assert f"'{action}'" in script
+
+
 def test_builtin_provider_loads(tmp_path: Path) -> None:
+    provider = registry.load_provider("chrome", tmp_path)
+    assert isinstance(provider, ChromeProvider)
+    assert "chrome" in registry.available_providers()
     provider = registry.load_provider("obscura", tmp_path)
     assert isinstance(provider, ObscuraProvider)
     assert "obscura" in registry.available_providers()
+    assert registry.DEFAULT_PROVIDER == "chrome"
+
+
+def test_runner_default_provider_is_chrome(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = main(
+        [
+            "call",
+            "--workspace",
+            "/workspace/eng",
+            "--request-b64",
+            _b64({"action": "capabilities"}),
+        ]
+    )
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc == 0 and out["ok"] and out["provider"] == "chrome" and "navigate" in out["text"]
 
 
 def test_unknown_provider_is_reported(tmp_path: Path) -> None:
@@ -183,3 +257,42 @@ def test_obscura_storage_name_is_confined(tmp_path: Path, name: str) -> None:
 
     with pytest.raises(ObscuraError):
         ObscuraProvider(tmp_path)._storage_path({"name": name})
+
+
+def test_chrome_missing_node_is_provider_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DECEPTICON_NODE_BIN", str(tmp_path / "absent"))
+    result = ChromeProvider(tmp_path).invoke(
+        BrowserRequest("navigate", {"url": "https://a.example/"})
+    )
+    assert not result.ok and result.error_code == "provider_unavailable"
+
+
+@pytest.mark.parametrize("name", ["../x", "a/b", "x" * 65, "é", "a.b"])
+def test_chrome_storage_name_is_confined(tmp_path: Path, name: str) -> None:
+    from decepticon_sandbox.browser.providers.chrome import ChromeError
+
+    with pytest.raises(ChromeError):
+        ChromeProvider(tmp_path)._storage_path({"name": name})
+
+
+def test_chrome_capabilities_is_available_without_starting_browser(tmp_path: Path) -> None:
+    result = ChromeProvider(tmp_path).invoke(BrowserRequest("capabilities"))
+    assert result.ok and result.provider == "chrome"
+    assert json.loads(result.text) == sorted(ACTIONS)
+    assert not (tmp_path / ".browser" / "chrome").exists()
+
+
+def test_chrome_headful_default_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    from decepticon_sandbox.browser.providers.chrome import _headless
+
+    monkeypatch.delenv("DECEPTICON_CHROME_HEADLESS", raising=False)
+    monkeypatch.delenv("INSANE_HEADLESS", raising=False)
+    assert _headless() is False
+    monkeypatch.setenv("INSANE_HEADLESS", "1")
+    assert _headless() is False
+    monkeypatch.setenv("DECEPTICON_CHROME_HEADLESS", "1")
+    assert _headless() is True
+    monkeypatch.setenv("DECEPTICON_CHROME_HEADLESS", "0")
+    assert _headless() is False
