@@ -322,11 +322,51 @@ window.onRecaptcha = function(token) { document.getElementById('recaptcha-token'
 <pre id="turnstile-token"></pre><pre id="recaptcha-token"></pre></body></html>"""
 
 
+_TURNSTILE_BRIDGE_PAGE = """<!doctype html><html><head><title>Explicit Turnstile Fixture</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'">
+</head><body>
+<form id="register-form">
+<input id="login" name="login">
+<div class="turnstile-wrap"><div class="turnstile svelte-test" role="group"
+     aria-label="Bot verification"></div></div>
+<button type="submit">Create account</button>
+</form>
+<pre id="explicit-token"></pre>
+<script src="/bridge.js"></script></body></html>"""
+
+_TURNSTILE_BRIDGE_SCRIPT = """
+window.__config = {"turnstileSiteKey":"0xEXPLICIT"};
+const form = document.getElementById('register-form');
+let rendered = false;
+function renderWidget() {
+  if (rendered) return;
+  rendered = true;
+  if (!window.turnstile || typeof window.turnstile.render !== 'function') {
+    document.body.setAttribute('data-turnstile-bridge', 'missing');
+    return;
+  }
+  document.body.setAttribute('data-turnstile-bridge',
+    window.turnstile.__decepticonBridge ? 'installed' : 'unknown');
+  window.turnstile.render(document.querySelector('.turnstile'), {
+    sitekey: '0xEXPLICIT',
+    action: 'spin-v1',
+    size: 'flexible',
+    callback: (token) => {
+      document.getElementById('explicit-token').textContent = token;
+    },
+  });
+}
+form.addEventListener('focusin', renderWidget, { once: true });
+"""
+
+
 @pytest.fixture
 def captcha_site(tmp_path: Path) -> Iterator[str]:
     root = tmp_path / "captcha-site"
     root.mkdir()
     (root / "captcha.html").write_text(_CAPTCHA_PAGE)
+    (root / "bridge.html").write_text(_TURNSTILE_BRIDGE_PAGE)
+    (root / "bridge.js").write_text(_TURNSTILE_BRIDGE_SCRIPT)
 
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
@@ -405,6 +445,53 @@ def test_chrome_captcha_detect_and_inject(tmp_path: Path, captcha_site: str) -> 
                 "evaluate", expression="document.getElementById('recaptcha-token').textContent"
             ).text.strip()
             == "tok-v2"
+        )
+    finally:
+        provider.shutdown()
+
+
+def test_chrome_turnstile_explicit_render_bridge(tmp_path: Path, captcha_site: str) -> None:
+    workspace = tmp_path / "workspace"
+    provider = ChromeProvider(workspace)
+
+    def run(action: str, **args):
+        result = provider.invoke(BrowserRequest(action, args).validate())
+        assert result.ok, f"{action}: {result.error_code} {result.error}"
+        return result
+
+    try:
+        run("navigate", url=f"{captcha_site}/bridge.html", wait_until="load")
+        detected = json.loads(run("captcha_detect").text)
+        assert detected["found"] is True
+        turnstile = next(
+            item
+            for item in detected["captchas"]
+            if item["type"] == "turnstile" and item["sitekey"] == "0xEXPLICIT"
+        )
+        assert turnstile["action"] == "spin-v1"
+        assert (
+            run(
+                "evaluate",
+                expression="document.body.getAttribute('data-turnstile-bridge')",
+            ).text.strip()
+            == "installed"
+        )
+        token = "tok-turnstile-explicit-7f3a9c"
+        injected_result = run(
+            "captcha_inject", type="turnstile", sitekey="0xEXPLICIT", token=token
+        )
+        assert token not in injected_result.text
+        injected = json.loads(injected_result.text)
+        assert injected["injected"] is True
+        assert "cf-turnstile-response" in injected["fields"]
+        assert "turnstile.render.callback" in injected["callbacks_called"]
+        assert injected["callback_errors"] == []
+        assert (
+            run(
+                "evaluate",
+                expression="document.getElementById('explicit-token').textContent",
+            ).text.strip()
+            == token
         )
     finally:
         provider.shutdown()

@@ -28,6 +28,7 @@ const ACTIONS = [
 ];
 
 const CAPTCHA_TYPES = new Set(['turnstile', 'recaptcha_v2', 'recaptcha_v3', 'hcaptcha']);
+const TURNSTILE_WIDGETS_ATTR = 'data-decepticon-turnstile-widgets';
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_LOG_ENTRIES = 500;
@@ -236,6 +237,227 @@ function attachNetworkLogging(ctx) {
   });
 }
 
+async function installCaptchaBridge(ctx) {
+  if (typeof ctx.addInitScript !== 'function') return;
+  await ctx.addInitScript(() => {
+    try {
+      const ATTR = 'data-decepticon-turnstile-widgets';
+      if (window.__decepticonTurnstileBridgeInstalled) return;
+      if (window.turnstile && window.turnstile.__decepticonBridge) return;
+      window.__decepticonTurnstileBridgeInstalled = true;
+      const records = new Map();
+      const state = { real: null };
+      let nextId = 1;
+      const publish = () => {
+        try {
+          if (!document.documentElement) return;
+          const widgets = [];
+          for (const rec of records.values()) {
+            widgets.push({
+              id: rec.id,
+              sitekey: rec.sitekey,
+              action: rec.action,
+              cdata: rec.cdata,
+              pagedata: rec.pagedata,
+              is_invisible: rec.is_invisible,
+              is_enterprise: rec.is_enterprise,
+            });
+          }
+          document.documentElement.setAttribute(ATTR, JSON.stringify(widgets));
+        } catch (_error) { /* DOM may not be ready yet */ }
+      };
+      const capture = (container, options) => {
+        const opts = options && typeof options === 'object' ? options : {};
+        const sitekey = typeof opts.sitekey === 'string' ? opts.sitekey : '';
+        const action = typeof opts.action === 'string' ? opts.action : '';
+        const cdata = typeof opts.cdata === 'string' ? opts.cdata : '';
+        const pagedata = typeof opts.pagedata === 'string'
+          ? opts.pagedata
+          : (typeof opts['page-data'] === 'string' ? opts['page-data'] : '');
+        const size = typeof opts.size === 'string' ? opts.size.toLowerCase() : '';
+        const record = {
+          id: `dcpt-ts-${nextId++}`,
+          container: container || null,
+          sitekey,
+          action,
+          cdata,
+          pagedata,
+          is_invisible: size === 'invisible' || opts.invisible === true,
+          is_enterprise: opts.enterprise === true,
+          callback: typeof opts.callback === 'function' ? opts.callback : null,
+          expiredCallback: typeof opts['expired-callback'] === 'function'
+            ? opts['expired-callback']
+            : (typeof opts.expiredCallback === 'function' ? opts.expiredCallback : null),
+          lastToken: '',
+        };
+        if (container && container.setAttribute) {
+          try {
+            if (sitekey) container.setAttribute('data-sitekey', sitekey);
+            if (action) container.setAttribute('data-action', action);
+            if (cdata) container.setAttribute('data-cdata', cdata);
+            if (pagedata) container.setAttribute('data-pagedata', pagedata);
+            if (record.is_invisible) container.setAttribute('data-size', 'invisible');
+            container.setAttribute('data-decepticon-turnstile-id', record.id);
+          } catch (_error) { /* non-element container */ }
+        }
+        records.set(record.id, record);
+        publish();
+        return record;
+      };
+      const injectIntoRecords = (token, sitekey) => {
+        const called = [];
+        const errors = [];
+        if (!records.size) return { called, errors };
+        let matched = false;
+        for (const rec of records.values()) {
+          if (sitekey && rec.sitekey !== sitekey) continue;
+          matched = true;
+          rec.lastToken = token;
+          if (typeof rec.callback === 'function') {
+            try {
+              rec.callback(token);
+              if (!called.includes('turnstile.render.callback')) {
+                called.push('turnstile.render.callback');
+              }
+            } catch (error) {
+              errors.push(`turnstile.render.callback: ${error && error.message ? error.message : String(error)}`);
+            }
+          } else {
+            errors.push(`turnstile.render.callback: no callback captured for ${rec.id}`);
+          }
+        }
+        if (!matched) errors.push('turnstile.render.callback: no captured widget matched the sitekey');
+        return { called, errors };
+      };
+      const stub = {
+        __decepticonBridge: true,
+        render(container, options) {
+          return capture(container, options).id;
+        },
+        reset(id) {
+          const rec = records.get(id);
+          if (!rec) return;
+          rec.lastToken = '';
+          if (rec.expiredCallback) {
+            try { rec.expiredCallback(); } catch (_error) { /* widget callback error */ }
+          }
+        },
+        remove(id) {
+          const rec = records.get(id);
+          if (rec && rec.container && rec.container.removeAttribute) {
+            try {
+              for (const name of [
+                'data-sitekey', 'data-action', 'data-cdata', 'data-pagedata',
+                'data-size', 'data-decepticon-turnstile-id',
+              ]) rec.container.removeAttribute(name);
+            } catch (_error) { /* non-element container */ }
+          }
+          records.delete(id);
+          publish();
+        },
+        execute(id) {
+          const rec = records.get(id);
+          if (!rec || !rec.callback || !rec.lastToken) return Promise.resolve('');
+          try { rec.callback(rec.lastToken); } catch (_error) { /* widget callback error */ }
+          return Promise.resolve(rec.lastToken);
+        },
+        getResponse(id) {
+          const rec = id ? records.get(id) : Array.from(records.values())[0];
+          return rec ? rec.lastToken : '';
+        },
+        isExpired() {
+          return false;
+        },
+        ready(callback) {
+          if (typeof callback === 'function') {
+            try { callback(); } catch (_error) { /* widget callback error */ }
+          }
+        },
+        __decepticonInject(token, sitekey) {
+          return injectIntoRecords(token, sitekey);
+        },
+      };
+      const wrapReal = (real) => {
+        if (!real || typeof real.render !== 'function' || real.__decepticonWrapped) return real;
+        try {
+          const originalRender = real.render.bind(real);
+          real.render = function wrappedRender(container, options) {
+            capture(container, options);
+            return originalRender(container, options);
+          };
+          Object.defineProperty(real, '__decepticonWrapped', {
+            value: true,
+            configurable: true,
+          });
+        } catch (_error) { /* non-extensible real API */ }
+        return real;
+      };
+      try {
+        Object.defineProperty(window, 'turnstile', {
+          configurable: true,
+          enumerable: true,
+          get() { return state.real || stub; },
+          set(value) {
+            if (value && value !== stub && typeof value === 'object') {
+              state.real = wrapReal(value);
+            }
+          },
+        });
+      } catch (_error) {
+        try { window.turnstile = stub; } catch (_ignored) { /* page locked window */ }
+      }
+      // Page CSP commonly blocks inline <script> elements, and Patchright runs
+      // page.evaluate() in an isolated world. The isolated world therefore sets
+      // a request attribute and dispatches a DOM event; this main-world listener
+      // invokes the captured callbacks synchronously and publishes the result on
+      // a one-shot attribute.
+      const REQUEST_ATTR = 'data-decepticon-captcha-request';
+      const EVENT_NAME = 'decepticon-captcha-bridge';
+      document.addEventListener(EVENT_NAME, () => {
+        let payload = null;
+        try {
+          const raw = document.documentElement && document.documentElement.getAttribute(REQUEST_ATTR);
+          if (!raw) return;
+          document.documentElement.removeAttribute(REQUEST_ATTR);
+          payload = JSON.parse(raw);
+        } catch (_error) { return; }
+        if (!payload || typeof payload.resultKey !== 'string') return;
+        const called = [];
+        const errors = [];
+        const addCalled = (name) => {
+          if (typeof name === 'string' && name && !called.includes(name)) called.push(name);
+        };
+        if (payload.type === 'turnstile') {
+          try {
+            const outcome = injectIntoRecords(payload.token, payload.sitekey || '');
+            for (const name of outcome.called || []) addCalled(name);
+            for (const message of outcome.errors || []) errors.push(message);
+          } catch (error) {
+            errors.push(`turnstile bridge: ${error && error.message ? error.message : String(error)}`);
+          }
+        }
+        for (const name of Array.isArray(payload.names) ? payload.names : []) {
+          try {
+            const fn = window[name];
+            if (typeof fn === 'function') {
+              fn(payload.token);
+              addCalled(name);
+            }
+          } catch (error) {
+            errors.push(`${name}: ${error && error.message ? error.message : String(error)}`);
+          }
+        }
+        try {
+          document.documentElement.setAttribute(payload.resultKey, JSON.stringify({
+            callbacks_called: called,
+            callback_errors: errors,
+          }));
+        } catch (_error) { /* DOM unavailable while navigating */ }
+      });
+    } catch (_error) { /* never break page scripts */ }
+  });
+}
+
 async function launchBrowser() {
   let chromium;
   try {
@@ -264,6 +486,7 @@ async function launchBrowser() {
     if (!pageIds.has(page)) registerPage(page);
   });
   attachNetworkLogging(context);
+  await installCaptchaBridge(context);
   await resetStartupPages();
 }
 
@@ -428,9 +651,69 @@ function requireText(args, name) {
   return value;
 }
 
+async function wakeTurnstileWidgets(active, sitekey) {
+  const deadline = Date.now() + 2500;
+  let prompted = false;
+  while (Date.now() < deadline) {
+    const outcome = await active.evaluate((wanted) => {
+      const hasContainer = Boolean(document.querySelector(
+        '.turnstile, .cf-turnstile, [class*="turnstile"], [id*="turnstile"], [aria-label="Bot verification"]'
+      ));
+      let bridge = [];
+      try {
+        const raw = document.documentElement.getAttribute('data-decepticon-turnstile-widgets');
+        if (raw) bridge = JSON.parse(raw);
+      } catch (_error) { bridge = []; }
+      const bridgeReady = Array.isArray(bridge) && bridge.some(
+        (item) => item && item.sitekey && (!wanted || item.sitekey === wanted)
+      );
+      const domReady = Array.from(document.querySelectorAll('[data-sitekey]')).some(
+        (element) => element.getAttribute('data-sitekey') &&
+          (!wanted || element.getAttribute('data-sitekey') === wanted)
+      );
+      return {
+        hasContainer,
+        ready: domReady || bridgeReady,
+        bridgeFound: Array.isArray(bridge) && bridge.length > 0,
+      };
+    }, sitekey);
+    if (outcome.ready) return true;
+    if (!outcome.hasContainer && !outcome.bridgeFound) return false;
+    if (!prompted) {
+      prompted = true;
+      await active.evaluate(() => {
+        try {
+          const containers = Array.from(document.querySelectorAll(
+            '.turnstile, .cf-turnstile, [class*="turnstile"], [id*="turnstile"], [aria-label="Bot verification"]'
+          ));
+          for (const element of containers) {
+            if (typeof element.scrollIntoView === 'function') {
+              element.scrollIntoView({ block: 'center', inline: 'nearest' });
+            }
+            const form = element.closest && element.closest('form');
+            if (form && typeof form.dispatchEvent === 'function') {
+              form.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+            }
+          }
+          if (!containers.length) {
+            for (const form of Array.from(document.querySelectorAll('form'))) {
+              if (typeof form.dispatchEvent === 'function') {
+                form.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+              }
+            }
+          }
+        } catch (_error) { /* page may block focus/scroll */ }
+      });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+  return false;
+}
+
 async function detectCaptchas(active, args) {
   const wanted = typeof args.type === 'string' && args.type ? args.type : null;
   if (wanted && !CAPTCHA_TYPES.has(wanted)) throw invalidRequest(`unsupported captcha type: ${wanted}`);
+  if (!wanted || wanted === 'turnstile') await wakeTurnstileWidgets(active, '');
   return active.evaluate((wantedType) => {
     const scripts = Array.from(document.scripts).map((script) => script.src || '');
     const frames = Array.from(document.querySelectorAll('iframe')).map((frame) => frame.src || '');
@@ -508,6 +791,44 @@ async function detectCaptchas(active, args) {
         add(action || renderedV3 ? 'recaptcha_v3' : 'recaptcha_v2', el);
       }
     }
+    // Turnstile components that render through JS (Svelte/React/Vue) pass the
+    // sitekey to turnstile.render(). The main-world bridge mirrors options onto
+    // the container and publishes them here; fall back to inline page config
+    // when the lazy widget has not rendered yet.
+    try {
+      const raw = document.documentElement.getAttribute('data-decepticon-turnstile-widgets');
+      const widgets = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(widgets)) {
+        for (const item of widgets) {
+          if (!item || typeof item.sitekey !== 'string' || !item.sitekey) continue;
+          if (captchas.some((entry) => entry.type === 'turnstile' && entry.sitekey === item.sitekey)) {
+            continue;
+          }
+          add('turnstile', null, {
+            sitekey: item.sitekey,
+            action: typeof item.action === 'string' ? item.action : '',
+            cdata: typeof item.cdata === 'string' ? item.cdata : '',
+            pagedata: typeof item.pagedata === 'string' ? item.pagedata : '',
+            is_invisible: item.is_invisible === true,
+            is_enterprise: item.is_enterprise === true,
+          });
+        }
+      }
+    } catch (_error) { /* malformed bridge metadata */ }
+    const hasTurnstileContainer = Boolean(document.querySelector(
+      '.turnstile, .cf-turnstile, [class*="turnstile"], [id*="turnstile"], [aria-label="Bot verification"]'
+    ));
+    if (hasTurnstileContainer && !captchas.some((entry) => entry.type === 'turnstile')) {
+      const configPattern = /["']?turnstile_site_key["']?\s*[:=]\s*["']([^"'\s]{1,1024})["']|["']?turnstileSiteKey["']?\s*[:=]\s*["']([^"'\s]{1,1024})["']/i;
+      for (const script of Array.from(document.scripts)) {
+        if (script.src) continue;
+        const match = configPattern.exec(script.textContent || '');
+        if (match) {
+          add('turnstile', null, { sitekey: match[1] || match[2] });
+          break;
+        }
+      }
+    }
     const fieldNames = Array.from(document.querySelectorAll(
       'textarea[name="g-recaptcha-response"], input[name="g-recaptcha-response"], ' +
       'textarea[name="cf-turnstile-response"], input[name="cf-turnstile-response"], ' +
@@ -531,6 +852,7 @@ async function injectCaptchaToken(active, args) {
     throw invalidRequest('captcha token must be a non-empty bounded string');
   }
   const sitekey = typeof args.sitekey === 'string' ? args.sitekey : '';
+  if (type === 'turnstile') await wakeTurnstileWidgets(active, sitekey);
   return active.evaluate(({ captchaType, captchaToken, wantedSitekey }) => {
     const fieldNames = {
       turnstile: ['cf-turnstile-response', 'g-recaptcha-response'],
@@ -581,9 +903,9 @@ async function injectCaptchaToken(active, args) {
       setFieldValue(field);
       injectedFields.push(name);
     }
-    // Patchright runs page.evaluate in an isolated world, so page globals such
-    // as the widget's data-callback are not visible there. Invoke callbacks in
-    // the page's main world through a synthetic script element instead.
+    // Patchright runs page.evaluate in an isolated world and the page CSP can
+    // block inline script elements. Ask the main-world bridge installed at
+    // document start to invoke widget callbacks via a synchronous DOM event.
     let callbacksCalled = [];
     const callbackErrors = [];
     const callbackNames = [];
@@ -595,17 +917,28 @@ async function injectCaptchaToken(active, args) {
       addCallback('tsCallback');
       addCallback('onTurnstileSuccess');
     }
-    if (callbackNames.length) {
+    if (callbackNames.length || captchaType === 'turnstile') {
       const probeKey = `data-captcha-callbacks-${Math.random().toString(36).slice(2)}`;
-      const payload = JSON.stringify({ names: callbackNames, token: captchaToken, probeKey });
-      const script = document.createElement('script');
-      script.textContent = `(function(){var payload=${payload};var called=[];var errors=[];for(var i=0;i<payload.names.length;i++){var name=payload.names[i];try{var fn=window[name];if(typeof fn==='function'){fn(payload.token);called.push(name);}}catch(err){errors.push(name+': '+(err&&err.message?err.message:String(err)));}}document.documentElement.setAttribute(payload.probeKey,JSON.stringify({callbacks_called:called,callback_errors:errors}));})();`;
-      (document.head || document.documentElement).appendChild(script);
-      script.remove();
-      const raw = document.documentElement.getAttribute(probeKey);
-      document.documentElement.removeAttribute(probeKey);
+      const requestKey = 'data-decepticon-captcha-request';
+      const payload = JSON.stringify({
+        names: callbackNames,
+        token: captchaToken,
+        sitekey: wantedSitekey,
+        type: captchaType,
+        resultKey: probeKey,
+      });
+      let raw = null;
+      try {
+        document.documentElement.setAttribute(requestKey, payload);
+        document.dispatchEvent(new Event('decepticon-captcha-bridge'));
+        raw = document.documentElement.getAttribute(probeKey);
+        document.documentElement.removeAttribute(probeKey);
+        document.documentElement.removeAttribute(requestKey);
+      } catch (_error) {
+        raw = null;
+      }
       if (raw === null) {
-        callbackErrors.push('callback invocation was blocked by the page policy');
+        callbackErrors.push('captcha main-world bridge is unavailable or blocked');
       } else {
         try {
           const outcome = JSON.parse(raw);

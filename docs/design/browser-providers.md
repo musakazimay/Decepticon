@@ -159,6 +159,18 @@ side (Python agent tools and the Rust Quantum runtime) and uses only the
    local page. The agent output reports only fields/callbacks metadata, never
    the token or API key.
 
+For Turnstile widgets rendered through `turnstile.render()` (Svelte/React/Vue
+components, no `data-sitekey` in the DOM), the Chrome provider installs a
+main-world bridge at document start. The bridge wraps or stubs
+`window.turnstile.render`, records sitekey/action/cdata/pagedata and captures
+the render callback, so `captcha_detect` can report the explicit action (for
+example `turnstile-spin-v1`) even when the third-party Turnstile script is out
+of OpenShell policy. Because Patchright evaluates page scripts in an isolated
+world and target CSP commonly blocks inline `<script>` elements,
+`captcha_inject` invokes the captured callback through a synchronous DOM event
+handled by the same main-world bridge and reports `callbacks_called` /
+`callback_errors` without leaking the token.
+
 `DECEPTICON_2CAPTCHA_ENABLED` defaults to off; without it the tool fails
 closed with `captcha_disabled` before contacting the sandbox or 2Captcha.
 Other bounds are `DECEPTICON_2CAPTCHA_API_BASE`
