@@ -19,6 +19,7 @@ pub(crate) const POLL_INTERVAL_ENV: &str = "DECEPTICON_2CAPTCHA_POLL_INTERVAL_S"
 
 const DEFAULT_API_BASE: &str = "https://api.2captcha.com";
 const DEFAULT_TIMEOUT_S: f64 = 180.0;
+const MIN_TIMEOUT_OVERRIDE_S: f64 = 120.0;
 const DEFAULT_POLL_INTERVAL_S: f64 = 5.0;
 const MAX_TIMEOUT_S: f64 = 600.0;
 const MAX_POLL_INTERVAL_S: f64 = 60.0;
@@ -442,6 +443,23 @@ async fn post_json(
     Ok(data)
 }
 
+fn effective_timeout(config_timeout: f64, timeout_s: Option<f64>) -> Result<f64, CaptchaError> {
+    let effective = timeout_s.unwrap_or(config_timeout);
+    if !effective.is_finite() || effective <= 0.0 || effective > MAX_TIMEOUT_S {
+        return Err(CaptchaError::new(
+            "invalid_request",
+            format!("timeout_s must be > 0 and <= {MAX_TIMEOUT_S}"),
+        ));
+    }
+    // Solving commonly needs a minute or more; keep a safe floor for caller
+    // overrides while preserving an operator-configured short default.
+    Ok(if timeout_s.is_some() {
+        effective.max(MIN_TIMEOUT_OVERRIDE_S)
+    } else {
+        effective
+    })
+}
+
 pub(crate) async fn solve_task(
     config: &TwoCaptchaConfig,
     captcha: &Value,
@@ -450,16 +468,7 @@ pub(crate) async fn solve_task(
     timeout_s: Option<f64>,
 ) -> Result<String, CaptchaError> {
     let task = build_task(captcha, action, min_score)?;
-    let effective_timeout = timeout_s.unwrap_or(config.timeout_s);
-    if !effective_timeout.is_finite()
-        || effective_timeout <= 0.0
-        || effective_timeout > MAX_TIMEOUT_S
-    {
-        return Err(CaptchaError::new(
-            "invalid_request",
-            format!("timeout_s must be > 0 and <= {MAX_TIMEOUT_S}"),
-        ));
-    }
+    let effective_timeout = effective_timeout(config.timeout_s, timeout_s)?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
@@ -812,6 +821,26 @@ mod tests {
         assert!(error.message.contains("ERROR_KEY_DOES_NOT_EXIST"));
         assert!(!error.message.contains("super-secret-key"));
         server.abort();
+    }
+
+    #[test]
+    fn short_timeout_override_is_clamped_to_safe_floor() {
+        assert_eq!(effective_timeout(180.0, Some(60.0)).unwrap(), 120.0);
+        assert_eq!(effective_timeout(180.0, Some(30.0)).unwrap(), 120.0);
+        assert_eq!(effective_timeout(180.0, Some(240.0)).unwrap(), 240.0);
+        assert_eq!(effective_timeout(5.0, None).unwrap(), 5.0);
+        for invalid in [
+            Some(0.0),
+            Some(-1.0),
+            Some(601.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            assert_eq!(
+                effective_timeout(180.0, invalid).unwrap_err().code,
+                "invalid_request"
+            );
+        }
     }
 
     #[tokio::test]

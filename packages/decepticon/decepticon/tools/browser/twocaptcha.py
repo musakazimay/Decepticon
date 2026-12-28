@@ -41,6 +41,7 @@ POLL_INTERVAL_ENV = "DECEPTICON_2CAPTCHA_POLL_INTERVAL_S"
 DEFAULT_API_BASE = "https://api.2captcha.com"
 DEFAULT_TIMEOUT_S = 180.0
 DEFAULT_POLL_INTERVAL_S = 5.0
+MIN_TIMEOUT_OVERRIDE_S = 120.0
 MAX_TIMEOUT_S = 600.0
 ALLOWED_MIN_SCORES = (0.3, 0.7, 0.9)
 TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -279,6 +280,32 @@ async def _post_json(
     return data
 
 
+def _effective_timeout(timeout_s: float | None, default: float) -> float:
+    if timeout_s is None:
+        effective = default
+    else:
+        try:
+            effective = float(timeout_s)
+        except (TypeError, ValueError) as exc:
+            raise CaptchaError("invalid_request", "timeout_s must be a positive number") from exc
+    if (
+        not math.isfinite(effective)
+        or effective <= 0
+        or effective > MAX_TIMEOUT_S
+    ):
+        raise CaptchaError(
+            "invalid_request",
+            f"timeout_s must be > 0 and <= {MAX_TIMEOUT_S:g}",
+        )
+    # reCAPTCHA/Turnstile solving commonly needs a minute or more. An explicit
+    # short override (for example 60 s) would abort a solve that is still about
+    # to succeed, so clamp caller overrides to a safe floor while leaving an
+    # operator-configured default untouched.
+    if timeout_s is not None:
+        effective = max(effective, MIN_TIMEOUT_OVERRIDE_S)
+    return effective
+
+
 async def solve_captcha_task(
     config: TwoCaptchaConfig,
     captcha: dict[str, Any],
@@ -290,19 +317,7 @@ async def solve_captcha_task(
 ) -> str:
     """Solve one captcha through 2Captcha's Solver API and return its token."""
     task = build_task(captcha, action=action, min_score=min_score)
-    try:
-        effective_timeout = config.timeout_s if timeout_s is None else float(timeout_s)
-    except (TypeError, ValueError) as exc:
-        raise CaptchaError("invalid_request", "timeout_s must be a positive number") from exc
-    if (
-        not math.isfinite(effective_timeout)
-        or effective_timeout <= 0
-        or effective_timeout > MAX_TIMEOUT_S
-    ):
-        raise CaptchaError(
-            "invalid_request",
-            f"timeout_s must be > 0 and <= {MAX_TIMEOUT_S:g}",
-        )
+    effective_timeout = _effective_timeout(timeout_s, config.timeout_s)
 
     owned = client is None
     if client is None:

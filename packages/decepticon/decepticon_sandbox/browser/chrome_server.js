@@ -406,6 +406,249 @@ async function installCaptchaBridge(ctx) {
       } catch (_error) {
         try { window.turnstile = stub; } catch (_ignored) { /* page locked window */ }
       }
+      // reCAPTCHA pages normally load google.com/recaptcha/api.js, which an
+      // engagement-scoped OpenShell policy blocks along with other third-party
+      // origins. Provide a main-world compatible API so page scripts can
+      // render/execute widgets and read the injected token, and publish the
+      // captured widget metadata for the isolated-world detector.
+      const RECAPTCHA_ATTR = 'data-decepticon-recaptcha-widgets';
+      const recaptchaRecords = new Map();
+      const recaptchaState = { real: null };
+      let nextRecaptchaId = 1;
+      const publishRecaptcha = () => {
+        try {
+          if (!document.documentElement) return;
+          const widgets = [];
+          for (const rec of recaptchaRecords.values()) {
+            widgets.push({
+              id: rec.id,
+              kind: rec.kind,
+              sitekey: rec.sitekey,
+              action: rec.action,
+              is_invisible: rec.is_invisible,
+              is_enterprise: rec.is_enterprise,
+            });
+          }
+          document.documentElement.setAttribute(RECAPTCHA_ATTR, JSON.stringify(widgets));
+        } catch (_error) { /* DOM may not be ready yet */ }
+      };
+      const captureRecaptcha = (container, options, kind) => {
+        const opts = options && typeof options === 'object' ? options : {};
+        if (typeof container === 'string') {
+          try {
+            container = container.charAt(0) === '#'
+              ? document.getElementById(container.slice(1))
+              : (document.getElementById(container) || document.querySelector(container));
+          } catch (_error) { container = null; }
+        }
+        const attrSitekey = container && container.getAttribute
+          ? container.getAttribute('data-sitekey')
+          : '';
+        const sitekey = typeof opts.sitekey === 'string' && opts.sitekey
+          ? opts.sitekey
+          : (attrSitekey || '');
+        const action = typeof opts.action === 'string' ? opts.action : '';
+        const size = typeof opts.size === 'string' ? opts.size.toLowerCase() : '';
+        const resolvedKind = kind === 'recaptcha_v3' ? 'recaptcha_v3' : 'recaptcha_v2';
+        let record = null;
+        for (const candidate of recaptchaRecords.values()) {
+          if ((container && candidate.container === container) ||
+              (sitekey && candidate.sitekey === sitekey &&
+               candidate.kind === resolvedKind &&
+               (!container || !candidate.container))) {
+            record = candidate;
+            break;
+          }
+        }
+        if (!record) {
+          record = {
+            id: `dcpt-rc-${nextRecaptchaId++}`,
+            container: container || null,
+            kind: resolvedKind,
+            sitekey,
+            action: '',
+            is_invisible: false,
+            is_enterprise: false,
+            callback: null,
+            expiredCallback: null,
+            lastToken: '',
+          };
+          recaptchaRecords.set(record.id, record);
+        }
+        if (sitekey) record.sitekey = sitekey;
+        if (action) record.action = action;
+        record.kind = resolvedKind;
+        if (typeof opts.callback === 'function') record.callback = opts.callback;
+        const expired = typeof opts['expired-callback'] === 'function'
+          ? opts['expired-callback']
+          : (typeof opts.expiredCallback === 'function' ? opts.expiredCallback : null);
+        if (expired) record.expiredCallback = expired;
+        record.is_invisible = record.is_invisible ||
+          size === 'invisible' || opts.invisible === true || resolvedKind === 'recaptcha_v3';
+        record.is_enterprise = record.is_enterprise || opts.enterprise === true;
+        if (container && container.setAttribute) {
+          try {
+            if (record.sitekey) container.setAttribute('data-sitekey', record.sitekey);
+            if (record.action) container.setAttribute('data-action', record.action);
+            if (record.is_invisible) container.setAttribute('data-size', 'invisible');
+            container.setAttribute('data-decepticon-recaptcha-id', record.id);
+          } catch (_error) { /* non-element container */ }
+        }
+        publishRecaptcha();
+        return record;
+      };
+      // When api.js is blocked there is no automatic reCAPTCHA rendering, so
+      // capture DOM-declared widgets lazily before reading or injecting tokens.
+      const discoverRecaptchaWidgets = () => {
+        if (!document || typeof document.querySelectorAll !== 'function') return;
+        let elements;
+        try {
+          elements = document.querySelectorAll(
+            '.g-recaptcha[data-sitekey], [data-sitekey][id^="g-recaptcha"], ' +
+            '[data-sitekey][id*="recaptcha"], [data-sitekey][class*="recaptcha"]'
+          );
+        } catch (_error) { return; }
+        for (const element of elements) {
+          try {
+            const existing = element.getAttribute('data-decepticon-recaptcha-id');
+            if (existing && recaptchaRecords.has(existing)) continue;
+            const sitekey = element.getAttribute('data-sitekey');
+            if (!sitekey) continue;
+            const size = (element.getAttribute('data-size') || '').toLowerCase();
+            captureRecaptcha(element, {
+              sitekey,
+              action: element.getAttribute('data-action') || '',
+              size,
+              invisible: size === 'invisible',
+            }, 'recaptcha_v2');
+          } catch (_error) { /* malformed widget element */ }
+        }
+      };
+      const recaptchaRecordFor = (idOrSitekey) => {
+        discoverRecaptchaWidgets();
+        if (idOrSitekey === undefined || idOrSitekey === null || idOrSitekey === '') {
+          return recaptchaRecords.values().next().value || null;
+        }
+        if (recaptchaRecords.has(idOrSitekey)) return recaptchaRecords.get(idOrSitekey);
+        for (const rec of recaptchaRecords.values()) {
+          if (rec.sitekey === idOrSitekey ||
+              (rec.container && rec.container === idOrSitekey)) return rec;
+        }
+        return null;
+      };
+      const injectRecaptchaRecords = (token, sitekey) => {
+        discoverRecaptchaWidgets();
+        const called = [];
+        const errors = [];
+        if (!recaptchaRecords.size) return { called, errors };
+        let matched = false;
+        for (const rec of recaptchaRecords.values()) {
+          if (sitekey && rec.sitekey !== sitekey) continue;
+          matched = true;
+          rec.lastToken = token;
+          if (typeof rec.callback === 'function') {
+            try {
+              rec.callback(token);
+              if (!called.includes('grecaptcha.callback')) called.push('grecaptcha.callback');
+            } catch (error) {
+              errors.push(`grecaptcha.callback: ${error && error.message ? error.message : String(error)}`);
+            }
+          }
+        }
+        if (!matched) errors.push('grecaptcha.callback: no captured widget matched the sitekey');
+        return { called, errors };
+      };
+      const recaptchaStub = {
+        __decepticonBridge: true,
+        render(container, options) {
+          return captureRecaptcha(container, options, 'recaptcha_v2').id;
+        },
+        execute(containerOrSitekey, options) {
+          let record = null;
+          const opts = options && typeof options === 'object' ? options : {};
+          if (containerOrSitekey && typeof containerOrSitekey === 'object') {
+            const merged = Object.assign({}, containerOrSitekey);
+            record = captureRecaptcha(null, merged, 'recaptcha_v3');
+          } else if (typeof containerOrSitekey === 'string' &&
+                     recaptchaRecords.has(containerOrSitekey)) {
+            record = recaptchaRecords.get(containerOrSitekey);
+          } else if (typeof containerOrSitekey === 'string' && containerOrSitekey) {
+            const merged = Object.assign({}, opts, { sitekey: containerOrSitekey });
+            record = captureRecaptcha(null, merged, 'recaptcha_v3');
+          } else {
+            record = recaptchaRecordFor();
+          }
+          const token = record ? record.lastToken : '';
+          if (record && token && typeof record.callback === 'function') {
+            try { record.callback(token); } catch (_error) { /* widget callback error */ }
+          }
+          return Promise.resolve(token);
+        },
+        reset(idOrSitekey) {
+          const record = recaptchaRecordFor(idOrSitekey);
+          if (!record) return;
+          record.lastToken = '';
+          if (record.expiredCallback) {
+            try { record.expiredCallback(); } catch (_error) { /* widget callback error */ }
+          }
+        },
+        getResponse(idOrSitekey) {
+          const record = recaptchaRecordFor(idOrSitekey);
+          return record ? record.lastToken : '';
+        },
+        ready(callback) {
+          if (typeof callback === 'function') {
+            try { callback(); } catch (_error) { /* widget callback error */ }
+          }
+        },
+        __decepticonInject(token, sitekey) {
+          return injectRecaptchaRecords(token, sitekey);
+        },
+      };
+      recaptchaStub.enterprise = recaptchaStub;
+      const wrapRealRecaptcha = (real) => {
+        if (!real || typeof real !== 'object' || real.__decepticonWrapped) return real;
+        try {
+          if (typeof real.render === 'function') {
+            const originalRender = real.render.bind(real);
+            real.render = function wrappedRecaptchaRender(container, options) {
+              captureRecaptcha(container, options, 'recaptcha_v2');
+              return originalRender(container, options);
+            };
+          }
+          if (typeof real.execute === 'function') {
+            const originalExecute = real.execute.bind(real);
+            real.execute = function wrappedRecaptchaExecute(sitekey, options) {
+              if (typeof sitekey === 'string' && sitekey) {
+                captureRecaptcha(null, Object.assign({}, options || {}, { sitekey }), 'recaptcha_v3');
+              }
+              return originalExecute(sitekey, options);
+            };
+          }
+          Object.defineProperty(real, '__decepticonWrapped', {
+            value: true,
+            configurable: true,
+          });
+          if (real.enterprise && real.enterprise !== real && typeof real.enterprise === 'object') {
+            wrapRealRecaptcha(real.enterprise);
+          }
+        } catch (_error) { /* non-extensible real API */ }
+        return real;
+      };
+      try {
+        Object.defineProperty(window, 'grecaptcha', {
+          configurable: true,
+          enumerable: true,
+          get() { return recaptchaState.real || recaptchaStub; },
+          set(value) {
+            if (value && value !== recaptchaStub && typeof value === 'object') {
+              recaptchaState.real = wrapRealRecaptcha(value);
+            }
+          },
+        });
+      } catch (_error) {
+        try { window.grecaptcha = recaptchaStub; } catch (_ignored) { /* page locked window */ }
+      }
       // Page CSP commonly blocks inline <script> elements, and Patchright runs
       // page.evaluate() in an isolated world. The isolated world therefore sets
       // a request attribute and dispatches a DOM event; this main-world listener
@@ -434,6 +677,14 @@ async function installCaptchaBridge(ctx) {
             for (const message of outcome.errors || []) errors.push(message);
           } catch (error) {
             errors.push(`turnstile bridge: ${error && error.message ? error.message : String(error)}`);
+          }
+        } else if (payload.type === 'recaptcha_v2' || payload.type === 'recaptcha_v3') {
+          try {
+            const outcome = injectRecaptchaRecords(payload.token, payload.sitekey || '');
+            for (const name of outcome.called || []) addCalled(name);
+            for (const message of outcome.errors || []) errors.push(message);
+          } catch (error) {
+            errors.push(`grecaptcha bridge: ${error && error.message ? error.message : String(error)}`);
           }
         }
         for (const name of Array.isArray(payload.names) ? payload.names : []) {
@@ -710,10 +961,78 @@ async function wakeTurnstileWidgets(active, sitekey) {
   return false;
 }
 
+async function wakeRecaptchaWidgets(active, sitekey) {
+  const deadline = Date.now() + 2500;
+  let prompted = false;
+  while (Date.now() < deadline) {
+    const outcome = await active.evaluate((wanted) => {
+      const hasContainer = Boolean(document.querySelector(
+        '.g-recaptcha, [data-decepticon-recaptcha-id], ' +
+        '[data-sitekey][id^="g-recaptcha"], [data-sitekey][id*="recaptcha"], ' +
+        'script[src*="recaptcha"]'
+      ));
+      let bridge = [];
+      try {
+        const raw = document.documentElement.getAttribute('data-decepticon-recaptcha-widgets');
+        if (raw) bridge = JSON.parse(raw);
+      } catch (_error) { bridge = []; }
+      const bridgeReady = Array.isArray(bridge) && bridge.some(
+        (item) => item && item.sitekey && (!wanted || item.sitekey === wanted)
+      );
+      const domReady = Array.from(document.querySelectorAll('[data-sitekey]')).some((element) => {
+        const key = element.getAttribute('data-sitekey');
+        if (!key || (wanted && key !== wanted)) return false;
+        const text = `${(element.className && String(element.className)) || ''} ${element.id || ''}`;
+        return Boolean(element.hasAttribute && element.hasAttribute('data-decepticon-recaptcha-id')) ||
+          /recaptcha/i.test(text) ||
+          Boolean(element.closest && element.closest('.g-recaptcha'));
+      });
+      return {
+        hasContainer,
+        ready: domReady || bridgeReady,
+        bridgeFound: Array.isArray(bridge) && bridge.length > 0,
+      };
+    }, sitekey);
+    if (outcome.ready) return true;
+    if (!outcome.hasContainer && !outcome.bridgeFound) return false;
+    if (!prompted) {
+      prompted = true;
+      await active.evaluate(() => {
+        try {
+          const containers = Array.from(document.querySelectorAll(
+            '.g-recaptcha, .h-captcha, [data-sitekey][id*="recaptcha"]'
+          ));
+          for (const element of containers) {
+            if (typeof element.scrollIntoView === 'function') {
+              element.scrollIntoView({ block: 'center', inline: 'nearest' });
+            }
+            const form = element.closest && element.closest('form');
+            if (form && typeof form.dispatchEvent === 'function') {
+              form.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+            }
+          }
+          if (!containers.length) {
+            for (const form of Array.from(document.querySelectorAll('form'))) {
+              if (typeof form.dispatchEvent === 'function') {
+                form.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+              }
+            }
+          }
+        } catch (_error) { /* page may block focus/scroll */ }
+      });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+  return false;
+}
+
 async function detectCaptchas(active, args) {
   const wanted = typeof args.type === 'string' && args.type ? args.type : null;
   if (wanted && !CAPTCHA_TYPES.has(wanted)) throw invalidRequest(`unsupported captcha type: ${wanted}`);
   if (!wanted || wanted === 'turnstile') await wakeTurnstileWidgets(active, '');
+  if (!wanted || wanted === 'recaptcha_v2' || wanted === 'recaptcha_v3') {
+    await wakeRecaptchaWidgets(active, '');
+  }
   return active.evaluate((wantedType) => {
     const scripts = Array.from(document.scripts).map((script) => script.src || '');
     const frames = Array.from(document.querySelectorAll('iframe')).map((frame) => frame.src || '');
@@ -815,6 +1134,25 @@ async function detectCaptchas(active, args) {
         }
       }
     } catch (_error) { /* malformed bridge metadata */ }
+    try {
+      const raw = document.documentElement.getAttribute('data-decepticon-recaptcha-widgets');
+      const widgets = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(widgets)) {
+        for (const item of widgets) {
+          if (!item || typeof item.sitekey !== 'string' || !item.sitekey) continue;
+          const kind = item.kind === 'recaptcha_v3' ? 'recaptcha_v3' : 'recaptcha_v2';
+          if (captchas.some((entry) => entry.type === kind && entry.sitekey === item.sitekey)) {
+            continue;
+          }
+          add(kind, null, {
+            sitekey: item.sitekey,
+            action: typeof item.action === 'string' ? item.action : '',
+            is_invisible: item.is_invisible === true,
+            is_enterprise: item.is_enterprise === true,
+          });
+        }
+      }
+    } catch (_error) { /* malformed bridge metadata */ }
     const hasTurnstileContainer = Boolean(document.querySelector(
       '.turnstile, .cf-turnstile, [class*="turnstile"], [id*="turnstile"], [aria-label="Bot verification"]'
     ));
@@ -853,6 +1191,9 @@ async function injectCaptchaToken(active, args) {
   }
   const sitekey = typeof args.sitekey === 'string' ? args.sitekey : '';
   if (type === 'turnstile') await wakeTurnstileWidgets(active, sitekey);
+  if (type === 'recaptcha_v2' || type === 'recaptcha_v3') {
+    await wakeRecaptchaWidgets(active, sitekey);
+  }
   return active.evaluate(({ captchaType, captchaToken, wantedSitekey }) => {
     const fieldNames = {
       turnstile: ['cf-turnstile-response', 'g-recaptcha-response'],
@@ -917,7 +1258,8 @@ async function injectCaptchaToken(active, args) {
       addCallback('tsCallback');
       addCallback('onTurnstileSuccess');
     }
-    if (callbackNames.length || captchaType === 'turnstile') {
+    if (callbackNames.length || captchaType === 'turnstile' ||
+        captchaType === 'recaptcha_v2' || captchaType === 'recaptcha_v3') {
       const probeKey = `data-captcha-callbacks-${Math.random().toString(36).slice(2)}`;
       const requestKey = 'data-decepticon-captcha-request';
       const payload = JSON.stringify({

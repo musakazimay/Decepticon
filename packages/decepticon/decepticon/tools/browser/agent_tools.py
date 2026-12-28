@@ -379,7 +379,10 @@ class SolveCaptchaArgs(_Args):
         default=None,
         gt=0,
         le=600,
-        description="Optional 2Captcha polling timeout in seconds (default 180).",
+        description=(
+            "Optional 2Captcha polling timeout in seconds (default 180; "
+            "explicit values below 120 are raised to 120)."
+        ),
     )
 
 

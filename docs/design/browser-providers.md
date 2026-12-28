@@ -171,13 +171,27 @@ world and target CSP commonly blocks inline `<script>` elements,
 handled by the same main-world bridge and reports `callbacks_called` /
 `callback_errors` without leaking the token.
 
+reCAPTCHA pages normally load `https://www.google.com/recaptcha/api.js`,
+which an engagement-scoped OpenShell policy also blocks. The same document-start
+bridge therefore provides a compatible `window.grecaptcha` stub
+(`render`/`execute`/`getResponse`/`reset`/`ready` and `enterprise`) and wraps a
+real API if one ever loads. It captures explicit `grecaptcha.render()` options
+and lazily discovers DOM-declared `.g-recaptcha[data-sitekey]` widgets, so
+`grecaptcha.getResponse()` reflects the injected token, `grecaptcha.reset()`
+does not throw, and both render callbacks and `data-callback` globals receive
+the token without the Google script.
+
 `DECEPTICON_2CAPTCHA_ENABLED` defaults to off; without it the tool fails
 closed with `captcha_disabled` before contacting the sandbox or 2Captcha.
 Other bounds are `DECEPTICON_2CAPTCHA_API_BASE`
 (default `https://api.2captcha.com`), `DECEPTICON_2CAPTCHA_TIMEOUT_S`
 (default 180, max 600) and `DECEPTICON_2CAPTCHA_POLL_INTERVAL_S`
-(default 5). The API key stays in the management service environment and is
-never written to the sandbox, workspace, logs or tool output. The 2Captcha
+(default 5). An agent-supplied `timeout_s` override is validated (`> 0`,
+max 600) and raised to at least 120 seconds, because real reCAPTCHA/Turnstile
+solves can take about a minute; an operator-configured short
+`DECEPTICON_2CAPTCHA_TIMEOUT_S` default is left unchanged. The API key stays
+in the management service environment and is never written to the sandbox,
+workspace, logs or tool output. The 2Captcha
 Browser API is intentionally not implemented: the target page is only ever
 opened by the sandbox-local browser under the compiled RoE policy.
 

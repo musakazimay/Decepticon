@@ -359,6 +359,55 @@ function renderWidget() {
 form.addEventListener('focusin', renderWidget, { once: true });
 """
 
+_RECAPTCHA_BRIDGE_PAGE = """<!doctype html><html><head><title>reCAPTCHA Bridge Fixture</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'">
+</head><body>
+<form id="login-form">
+<input id="email" name="email">
+<div id="inline-widget" class="g-recaptcha" data-sitekey="site-recaptcha-inline"
+     data-callback="onInlineRecaptcha"></div>
+<div id="explicit-slot" class="recaptcha-slot"></div>
+<button type="submit">Sign in</button>
+</form>
+<button type="button" id="check-response">Check response</button>
+<button type="button" id="reset-widget">Reset inline</button>
+<pre id="explicit-token"></pre><pre id="inline-token"></pre>
+<script src="/recaptcha-bridge.js"></script></body></html>"""
+
+_RECAPTCHA_BRIDGE_SCRIPT = """
+window.onInlineRecaptcha = function(token) {
+  document.getElementById('inline-token').textContent = token;
+};
+const form = document.getElementById('login-form');
+let widgetId = null;
+function renderWidget() {
+  if (widgetId !== null) return;
+  if (!window.grecaptcha || typeof window.grecaptcha.render !== 'function') {
+    document.body.setAttribute('data-recaptcha-bridge', 'missing');
+    return;
+  }
+  document.body.setAttribute('data-recaptcha-bridge',
+    window.grecaptcha.__decepticonBridge ? 'installed' : 'unknown');
+  widgetId = window.grecaptcha.render('explicit-slot', {
+    sitekey: 'site-recaptcha-explicit',
+    action: 'login',
+    callback: (token) => {
+      document.getElementById('explicit-token').textContent = token;
+    },
+  });
+}
+form.addEventListener('focusin', renderWidget, { once: true });
+document.getElementById('check-response').addEventListener('click', () => {
+  document.body.setAttribute('data-recaptcha-responses', JSON.stringify({
+    explicit: window.grecaptcha.getResponse('site-recaptcha-explicit'),
+    inline: window.grecaptcha.getResponse('site-recaptcha-inline'),
+  }));
+});
+document.getElementById('reset-widget').addEventListener('click', () => {
+  window.grecaptcha.reset('site-recaptcha-inline');
+});
+"""
+
 
 @pytest.fixture
 def captcha_site(tmp_path: Path) -> Iterator[str]:
@@ -367,6 +416,8 @@ def captcha_site(tmp_path: Path) -> Iterator[str]:
     (root / "captcha.html").write_text(_CAPTCHA_PAGE)
     (root / "bridge.html").write_text(_TURNSTILE_BRIDGE_PAGE)
     (root / "bridge.js").write_text(_TURNSTILE_BRIDGE_SCRIPT)
+    (root / "recaptcha-bridge.html").write_text(_RECAPTCHA_BRIDGE_PAGE)
+    (root / "recaptcha-bridge.js").write_text(_RECAPTCHA_BRIDGE_SCRIPT)
 
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
@@ -493,6 +544,102 @@ def test_chrome_turnstile_explicit_render_bridge(tmp_path: Path, captcha_site: s
             ).text.strip()
             == token
         )
+    finally:
+        provider.shutdown()
+
+
+def test_chrome_recaptcha_csp_bridge_without_google_script(
+    tmp_path: Path, captcha_site: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    provider = ChromeProvider(workspace)
+
+    def run(action: str, **args):
+        result = provider.invoke(BrowserRequest(action, args).validate())
+        assert result.ok, f"{action}: {result.error_code} {result.error}"
+        return result
+
+    try:
+        run("navigate", url=f"{captcha_site}/recaptcha-bridge.html", wait_until="load")
+        run(
+            "evaluate",
+            expression=(
+                "document.getElementById('login-form').dispatchEvent("
+                "new FocusEvent('focusin', {bubbles: true}))"
+            ),
+        )
+        assert (
+            run(
+                "evaluate",
+                expression="document.body.getAttribute('data-recaptcha-bridge')",
+            ).text.strip()
+            == "installed"
+        )
+        detected = json.loads(run("captcha_detect").text)
+        explicit = next(
+            item
+            for item in detected["captchas"]
+            if item["type"] == "recaptcha_v2"
+            and item["sitekey"] == "site-recaptcha-explicit"
+        )
+        assert explicit["action"] == "login"
+        assert any(
+            item["type"] == "recaptcha_v2" and item["sitekey"] == "site-recaptcha-inline"
+            for item in detected["captchas"]
+        )
+
+        explicit_token = "tok-recaptcha-explicit-c9a7e2"
+        explicit_result = run(
+            "captcha_inject",
+            type="recaptcha_v2",
+            sitekey="site-recaptcha-explicit",
+            token=explicit_token,
+        )
+        assert explicit_token not in explicit_result.text
+        injected = json.loads(explicit_result.text)
+        assert injected["injected"] is True
+        assert "g-recaptcha-response" in injected["fields"]
+        assert "grecaptcha.callback" in injected["callbacks_called"]
+        assert injected["callback_errors"] == []
+        assert (
+            run(
+                "evaluate",
+                expression="document.getElementById('explicit-token').textContent",
+            ).text.strip()
+            == explicit_token
+        )
+        read_responses = lambda: json.loads(  # noqa: E731
+            run(
+                "evaluate",
+                expression=(
+                    "document.getElementById('check-response').click();"
+                    "document.body.getAttribute('data-recaptcha-responses')"
+                ),
+            ).text.strip()
+        )
+        assert read_responses()["explicit"] == explicit_token
+
+        inline_token = "tok-recaptcha-inline-4bd1f8"
+        inline_result = run(
+            "captcha_inject",
+            type="recaptcha_v2",
+            sitekey="site-recaptcha-inline",
+            token=inline_token,
+        )
+        assert inline_token not in inline_result.text
+        inline_injected = json.loads(inline_result.text)
+        assert "onInlineRecaptcha" in inline_injected["callbacks_called"]
+        assert inline_injected["callback_errors"] == []
+        assert (
+            run(
+                "evaluate",
+                expression="document.getElementById('inline-token').textContent",
+            ).text.strip()
+            == inline_token
+        )
+        assert read_responses()["inline"] == inline_token
+        run("evaluate", expression="document.getElementById('reset-widget').click()")
+        assert read_responses()["inline"] == ""
     finally:
         provider.shutdown()
 

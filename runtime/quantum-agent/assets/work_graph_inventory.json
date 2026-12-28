@@ -48,7 +48,7 @@
       {"path":"src/work_quantum.rs","sha256":"0d0671cbd442bfaf2b601419b3fc8b4dd393c9d4a485d8f097aef2c2f56ab19c"},
       {"path":"src/bash.rs","sha256":"280b7481ddf120a5c8cdc396a7cb98f81fd1024bd0a6f32e35a4abf91fe15ae0"},
       {"path":"src/browser.rs","sha256":"438d0da8a6f2a7113bed5b92e5ab79b268ca63b877caccd22e436667a5109ae5"},
-      {"path":"src/twocaptcha.rs","sha256":"2b5016252bc899685183a9b30b6d169f70fa3911c358dde8311dea94ee57dc3f"},
+      {"path":"src/twocaptcha.rs","sha256":"a1ce5d65255eb2e2ed307f13c91741ec3cf7e88133cbaa169cf09d20baa539d2"},
       {"path":"src/verification.rs","sha256":"743bf740393d5661837d5787fdc3dca4d663edc022f0cb32cdcf051e92154eb7"},
       {"path":"src/sandbox/backend.rs","sha256":"f6bff435f4e6be3b97b6732abd5defda7f17cc46cc70084c5a6c84d82af52bc5"},
       {"path":"src/sandbox/work_graph.rs","sha256":"84d84824893fbac0250f7677c8004f53ed8ac45c0c8b41a10aad1662a8be7704"},

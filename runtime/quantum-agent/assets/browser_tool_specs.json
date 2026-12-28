@@ -1103,7 +1103,7 @@
             }
           ],
           "default": null,
-          "description": "Optional 2Captcha polling timeout in seconds (default 180).",
+          "description": "Optional 2Captcha polling timeout in seconds (default 180; explicit values below 120 are raised to 120).",
           "title": "Timeout S"
         }
       },

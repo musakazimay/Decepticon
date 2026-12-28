@@ -22,6 +22,8 @@ dated version section and add a comparison link.
 
 - Proposed fix\(browser\): support JS-rendered Turnstile widgets through a document-start main-world bridge that captures `turnstile.render` sitekey/action/callbacks and invokes injected callbacks through a CSP-safe synchronous DOM event (PR link pending).
 
+- Proposed fix\(browser\): mirror the document-start main-world bridge for reCAPTCHA so pages without the out-of-policy Google `api.js` still expose `window.grecaptcha` (`render`/`execute`/`getResponse`/`reset`), discover DOM-declared widgets, and deliver injected tokens to callbacks, while raising explicit 2Captcha `timeout_s` overrides below 120 seconds to avoid aborting solves that are still in flight (PR link pending).
+
 - Proposed consolidation of the single root version history under `CHAGELOG.md`, preserving all entries and updating the generator, release guidance and references ([PR #2052](https://github.com/BitterSecurity/Decepticon/pull/2052)).
 
 - test\(release\): qualify legacy placeholder-only proxy route ([PR #2047](https://github.com/BitterSecurity/Decepticon/pull/2047)).

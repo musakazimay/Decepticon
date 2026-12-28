@@ -331,3 +331,10 @@ async def test_invalid_timeout_is_rejected_before_http(timeout_s: float) -> None
                 _config(), _CAPTCHA, timeout_s=timeout_s, client=client
             )
     assert exc.value.code == "invalid_request"
+
+
+def test_short_timeout_override_is_clamped_to_safe_floor() -> None:
+    assert twocaptcha._effective_timeout(60.0, 180.0) == 120.0
+    assert twocaptcha._effective_timeout(30.0, 180.0) == 120.0
+    assert twocaptcha._effective_timeout(240.0, 180.0) == 240.0
+    assert twocaptcha._effective_timeout(None, 5.0) == 5.0
