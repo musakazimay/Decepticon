@@ -4,6 +4,17 @@
 > superseded by [ADR-0020](../adr/0020-public-web-openshell-boundary.md).
 > Engagement commands keep RoE egress; public search and fetch use a separate
 > OpenShell sandbox. Version references below describe earlier verification.
+>
+> Domain scope note (2026-12-28): A plain in-scope host/domain target now
+> authorizes its apex, every subdomain at any depth, and every path, query,
+> fragment, credential and port on those hosts. URL targets reduce to their
+> hostname and still contribute any explicit port to the pinned port set. The
+> compiler emits `{host: "domain"}` plus `{host: "**.domain"}` for a plain host
+> and accepts leading `*.base` (single label, no apex) and `**.base` (one or
+> more labels, no apex) globs only. Single-label host rules and single-label-base
+> recursive globs fail closed. Overlap (including subdomain exclusions against
+> an authorized host) is proven over the same label languages as the parser and
+> refused; URLs with malformed ports/missing hosts fail compilation.
 
 Date: 2026-11-03 · Status: draft for review · Baseline: `main` @ `cd252a5` (post PR #1139)
 Verification artifact of: prototype compiler + gateway grammar probes (see §5, §6)
@@ -54,9 +65,10 @@ Prototype: verified against the real evaluator this session (§6).
 
 | RoE construct | Policy construct | Notes |
 |---|---|---|
-| in_scope `host` | endpoint `{host, ports: [443], protocol: rest, enforcement: enforce, access: full}` | lowercase, trailing dot stripped (parser `types/roe.py:399` parity) |
-| in_scope `*.sub.base` glob | wildcard endpoint `{host: '*.sub.base', ...}` | OpenShell wildcard = **single label** (`*.base` matches `a.base`, not `a.b.base`) — **identical** to parser `matches_domain_glob` (`types/roe.py:349-357`, `[^.]+`) |
-| in_scope mid-glob (`api-*.base`) | wildcard endpoint (schema-accepted) | runtime match behavior needs live re-verify (§6 blocker) |
+| in_scope `host` | endpoints `{host: 'domain', ...}` + `{host: '**.domain', ...}` | lowercase, trailing dot stripped; authorizes apex plus every subdomain, matching OpenShell `**.domain` + apex semantics |
+| in_scope `*.sub.base` glob | wildcard endpoint `{host: '*.sub.base', ...}` | OpenShell wildcard = **single label** (`*.base` matches `a.base`, not `a.b.base` or the apex) — **identical** to parser `matches_domain_glob` |
+| in_scope `**.base` glob | recursive endpoint `{host: '**.base', ...}` | consumes one or more subdomain labels, never the apex; single-label base (`**.internal`) is refused as a TLD wildcard |
+| in_scope mid-glob (`api-*.base`) | **refused** | only leading `*.base` / `**.base` globs are kernel-proven |
 | in_scope CIDR/IP | hostless endpoint `{port: P, allowed_ips: [cidr]}` | forward-proxy path; `protocol: tcp` + `allowed_ips` is **invalid** (gateway-verified) |
 | out_of_scope | nothing emitted | default-deny covers it; overlap with in_scope = **compile error** (kernel would be wider than parser) |
 | forbidden_destinations (+default IMDS 5) | nothing emitted + compile-time coverage check | link-local/metadata are **kernel invariants** — always blocked upstream regardless of rules |
@@ -73,8 +85,9 @@ Prototype: verified against the real evaluator this session (§6).
    `build_engagement_roe`'s `ValueError` on empty scope, `types/roe.py:268-288`).
 
 Ports: parser is host-level (any port); kernel endpoints pin ports. Compiler emits
-`ports: [443, 80]` by default plus any ports extracted from in-scope URL rules
-(`network_scope_pattern` accepts explicit default-port URLs). Documented residual
+`ports: [443, 80]` by default plus any explicit ports extracted from in-scope URL
+rules (`network_scope_pattern` reduces URLs with paths, queries, fragments,
+credentials and non-default ports to their host scope). Documented residual
 divergence: parser allows arbitrary ports on in-scope hosts; kernel pins the list.
 Resolution (recommended): extend `MachineEnforcement` with optional per-rule ports in
 a follow-up so both layers share one contract.
@@ -108,8 +121,9 @@ raises every turn and is swallowed (retry loop). New flow, replacing the call si
 4. Scoped dynamic updates (discovered hosts): use incremental `policy update
    --add-endpoint/--rule-name` or `PolicyMergeOperation` patches instead of
    replacing tables; each update is `--wait`-verified. Wildcard endpoints remain the
-   primary mechanism so recon discoveries inside an approved wildcard need **no**
-   churn (single-label semantics bound them).
+   primary mechanism so recon discoveries inside an approved host/recursive
+   wildcard need **no** churn (plain hosts cover all subdomains; `*.base` stays
+   single-label).
 
 ## 5. Verified this session (2026-11-03, trial gateway v0.1.5, docker driver)
 

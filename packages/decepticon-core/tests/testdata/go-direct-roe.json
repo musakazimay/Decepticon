@@ -6,7 +6,7 @@
       "app.example.test"
     ],
     "out_of_scope": [
-      "admin.example.test"
+      "admin.other.test"
     ],
     "authorized_windows": [
       {

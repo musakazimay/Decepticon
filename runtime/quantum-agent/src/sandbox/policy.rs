@@ -266,11 +266,17 @@ mod tests {
             ["/dev/ptmx", "/dev/tty", "/dev/pts"]
         );
         let endpoints = &policy.network_policies["roe_in_scope"].endpoints;
-        assert_eq!(endpoints.len(), 2);
+        assert_eq!(endpoints.len(), 3);
         assert!(
             endpoints
                 .iter()
                 .any(|endpoint| endpoint.host == "example.com"
+                    && endpoint.enforcement == NetworkEnforcementMode::Enforce as i32)
+        );
+        assert!(
+            endpoints
+                .iter()
+                .any(|endpoint| endpoint.host == "**.example.com"
                     && endpoint.enforcement == NetworkEnforcementMode::Enforce as i32)
         );
         assert!(

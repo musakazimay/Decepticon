@@ -4,8 +4,9 @@ Operator/client creation supplies the machine scope in plan/roe.json.
 The runtime guardrail refuses gated tools when configuration is missing.
 Legacy mode keys are ignored: audit/warn/enforce are not runtime switches.
 
-Explicit denials precede a nonempty allowlist. Rules support host/IP/CIDR,
-single-label domain globs, forbidden-command regexes and testing windows.
+Explicit denials precede a nonempty allowlist. Rules support domains (a
+plain host authorizes its apex and every subdomain), single-label domain
+globs, recursive ``**.`` globs, forbidden-command regexes and testing windows.
 Concurrency and cadence are consumed by the middleware, not this evaluator.
 
 Fail-closed invariant: absent state is never read as configured state.
@@ -237,11 +238,12 @@ def normalize_scope_target(raw: str) -> str:
     """Reduce an engagement target to a scope-rule pattern.
 
     URLs (and scheme-relative ``//host`` forms) collapse to their hostname —
-    the parser/egress match on host, not path. CIDRs normalize to the canonical
-    network address (``10.0.0.5/24`` -> ``10.0.0.0/24``); only values carrying a
-    ``/`` are treated as networks, so a bare IP/host is not silently rewritten
-    to ``/32``. A ``host:port`` target authorizes the host on **all ports** —
-    the RoE is host-scoped and ports are not part of the network enforcement.
+    every path on an authorized host shares that host scope. CIDRs normalize
+    to the canonical network address (``10.0.0.5/24`` -> ``10.0.0.0/24``); only
+    values carrying a ``/`` are treated as networks, so a bare IP/host is not
+    silently rewritten to ``/32``. A ``host:port`` target authorizes the host
+    on **all ports** — the RoE is host-scoped and ports are not part of the
+    network enforcement.
     """
     value = (raw or "").strip()
     if not value:
@@ -360,8 +362,8 @@ def build_engagement_roe(
     in_scope = _dedupe_targets(targets)
     if not in_scope:
         raise ValueError("engagement RoE requires at least one in-scope target")
-    # A wildcard authorizes its matching labels only. An apex is included
-    # solely when the operator provided that host as a separate scope target.
+    # A plain host authorizes its apex and every subdomain; a wildcard
+    # authorizes its matching labels only (an apex needs its own host target).
     return {
         "engagement_name": engagement_name,
         "machine_enforcement": {
@@ -450,14 +452,29 @@ class Decision:
 
 
 def matches_domain_glob(pattern: str, candidate: str) -> bool:
-    """Match a DNS glob without crossing label boundaries.
+    """Match a DNS glob with label-aware wildcards.
 
     ``*`` matches one or more characters within one label; ``?`` matches
-    exactly one non-dot character. A wildcard grants neither its apex nor
-    deeper descendants. Additional hosts require their own scope rules.
+    exactly one non-dot character. A label consisting only of ``**`` consumes
+    one or more DNS labels, so ``**.example.com`` matches ``a.example.com``
+    and ``a.b.example.com`` but not the apex ``example.com``. A single-label
+    ``*`` wildcard grants neither its apex nor deeper descendants. Additional
+    hosts require their own scope rules unless a recursive ``**.`` glob covers
+    them.
     """
-    regex = re.escape(pattern).replace(r"\*", "[^.]+").replace(r"\?", "[^.]")
-    return re.fullmatch(regex, candidate, re.IGNORECASE) is not None
+    labels = pattern.split(".")
+    parts: list[str] = []
+    for index, label in enumerate(labels):
+        last = index == len(labels) - 1
+        if label == "**":
+            if last:
+                parts.append(r"[^.]+(?:\.[^.]+)*")
+            else:
+                parts.append(r"(?:[^.]+\.)+")
+            continue
+        escaped = re.escape(label).replace(r"\*", "[^.]+").replace(r"\?", "[^.]")
+        parts.append(escaped if last else escaped + r"\.")
+    return re.fullmatch("".join(parts), candidate, re.IGNORECASE) is not None
 
 
 def _glob_match(pattern: str, candidate: str) -> bool:
@@ -465,22 +482,23 @@ def _glob_match(pattern: str, candidate: str) -> bool:
 
 
 def network_scope_pattern(rule: ScopeRule, *, deny: bool = False) -> str | None:
+    """Reduce a host/URL rule to the hostname used for network matching.
+
+    A URL authorizes or denies its host across every path, query, fragment,
+    credential and port; path and port details are never separate permissions
+    in the host-scoped RoE. Malformed URLs, URLs without a hostname, invalid
+    ports, and non-host rule kinds with URL text cannot become a network rule.
+    """
     pattern = rule.pattern
     if pattern.lower().startswith(("http://", "https://")):
         try:
             parsed = urlsplit(pattern)
-            default_port = 443 if parsed.scheme.lower() == "https" else 80
-            if (
-                rule.kind not in ("auto", "host")
-                or not parsed.hostname
-                or parsed.username
-                or parsed.password
-                or (not deny and parsed.path not in ("", "/"))
-                or (not deny and parsed.query)
-                or (not deny and parsed.fragment)
-                or (not deny and parsed.port not in (None, default_port))
-            ):
+            if rule.kind not in ("auto", "host") or not parsed.hostname:
                 return None
+            # Validate the numeric port even though paths/ports collapse to a
+            # host scope; malformed ports must not silently parse differently
+            # from the OpenShell compiler.
+            _ = parsed.port
         except ValueError:
             return None
         pattern = parsed.hostname
@@ -508,7 +526,13 @@ def _matches_rule(rule: ScopeRule, target: str, *, deny: bool = False) -> bool:
             return False
     if kind == "domain-glob":
         return _glob_match(pattern.rstrip("."), norm_target)
-    return pattern.rstrip(".").lower() == norm_target.lower()
+    normalized_pattern = pattern.rstrip(".").lower()
+    if not normalized_pattern:
+        return False
+    candidate = norm_target.lower()
+    if kind == "host":
+        return candidate == normalized_pattern or candidate.endswith("." + normalized_pattern)
+    return normalized_pattern == candidate
 
 
 def _sensitive_tld_match(target: str, tlds: tuple[str, ...]) -> str | None:

@@ -14,7 +14,7 @@ from decepticon.middleware.policy_compiler import (
     roe_ports,
     sandbox_name,
 )
-from decepticon_core.types.roe import MachineEnforcement
+from decepticon_core.types.roe import MachineEnforcement, evaluate_target
 from decepticon_core.utils.roe_loader import load_machine_enforcement_file
 
 
@@ -32,7 +32,9 @@ class TestCompilation:
         assert compiled.errors == ()
         endpoints = _roe_section(compiled)["endpoints"]
         by_host = {ep["host"]: ep for ep in endpoints}
-        assert set(by_host) == {"example.com", "*.staging.example.com"}
+        # A plain host emits both the apex and the recursive subdomain
+        # endpoint; a single-label glob renders only its own pattern.
+        assert set(by_host) == {"example.com", "**.example.com", "*.staging.example.com"}
         for endpoint in endpoints:
             assert endpoint["ports"] == sorted(roe_ports())
             assert endpoint["protocol"] == "rest"
@@ -60,7 +62,36 @@ class TestCompilation:
     def test_engagement_policy_has_no_public_web_exception(self) -> None:
         compiled = _compile({"in_scope": ["example.com"]})
         assert set(compiled.policy["network_policies"]) == {"roe_in_scope"}
-        assert {ep["host"] for ep in _roe_section(compiled)["endpoints"]} == {"example.com"}
+        assert {ep["host"] for ep in _roe_section(compiled)["endpoints"]} == {
+            "example.com",
+            "**.example.com",
+        }
+
+    def test_recursive_glob_renders_kernel_endpoint_without_apex(self) -> None:
+        compiled = _compile({"in_scope": ["**.example.com"]})
+        assert compiled.errors == ()
+        assert {ep["host"] for ep in _roe_section(compiled)["endpoints"]} == {"**.example.com"}
+        rules = MachineEnforcement.from_dict({"in_scope": ["**.example.com"]})
+        assert evaluate_target("a.example.com", rules).allow
+        assert evaluate_target("a.b.example.com", rules).allow
+        assert not evaluate_target("example.com", rules).allow
+
+    def test_single_label_host_refuses_compilation(self) -> None:
+        compiled = _compile({"in_scope": ["src"]})
+        assert any("single-label hosts" in error for error in compiled.errors)
+
+    def test_explicit_host_kind_with_wildcards_refuses_compilation(self) -> None:
+        compiled = _compile({"in_scope": [{"target": "*.example.com", "type": "host"}]})
+        assert any("domain-glob rule" in error for error in compiled.errors)
+
+    def test_recursive_glob_requires_multi_label_base(self) -> None:
+        compiled = _compile({"in_scope": ["**.internal"]})
+        assert any("multi-label base" in error for error in compiled.errors)
+
+    def test_host_does_not_render_deep_subdomains_outside_its_scope_glob(self) -> None:
+        compiled = _compile({"in_scope": ["*.example.com"]})
+        assert compiled.errors == ()
+        assert {ep["host"] for ep in _roe_section(compiled)["endpoints"]} == {"*.example.com"}
 
     def test_deterministic_across_rule_order(self) -> None:
         one = _compile({"in_scope": ["a.example.com", "b.example.com", "c.example.com"]})
@@ -138,25 +169,68 @@ class TestFailClosed:
         compiled = _compile({"in_scope": ["*.example.net"], "out_of_scope": ["a.example.net"]})
         assert any("out_of_scope" in error for error in compiled.errors)
 
+    def test_out_of_scope_subdomain_overlaps_host_refuses(self) -> None:
+        compiled = _compile(
+            {"in_scope": ["example.com"], "out_of_scope": ["web.example.com"]}
+        )
+        assert any("out_of_scope" in error for error in compiled.errors)
+
+    def test_out_of_scope_url_overlaps_host_refuses(self) -> None:
+        compiled = _compile(
+            {
+                "in_scope": ["example.com"],
+                "out_of_scope": ["https://example.com/admin"],
+            }
+        )
+        assert any("out_of_scope" in error for error in compiled.errors)
+
     def test_non_leading_glob_refuses(self) -> None:
         compiled = _compile({"in_scope": ["api-*.example.com"]})
         assert any("kernel-proven" in error for error in compiled.errors)
 
-    def test_non_default_port_url_refuses(self) -> None:
-        compiled = _compile({"in_scope": ["http://example.com:8080/path"]})
+    def test_url_path_port_credentials_render_host_scope(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        compiled = _compile(
+            {"in_scope": ["http://user:pass@example.com:9443/path?x=1#frag"]}
+        )
+        assert compiled.errors == ()
+        endpoints = _roe_section(compiled)["endpoints"]
+        assert {ep["host"] for ep in endpoints} == {"example.com", "**.example.com"}
+        assert all(ep["ports"] == sorted({*roe_ports(), 9443}) for ep in endpoints)
+        rules = MachineEnforcement.from_dict(
+            {"in_scope": ["http://user:pass@example.com:9443/path?x=1#frag"]}
+        )
+        assert evaluate_target("example.com", rules).allow
+        assert evaluate_target("api.example.com", rules).allow
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "http:///path",
+            "http://example.com:notaport/path",
+            "http://example.com:99999/path",
+        ],
+    )
+    def test_malformed_url_refuses_compilation(self, target: str) -> None:
+        compiled = _compile({"in_scope": [target]})
+        assert any("URL form" in error for error in compiled.errors)
+
+    def test_url_with_non_host_kind_refuses_compilation(self) -> None:
+        compiled = _compile(
+            {"in_scope": [{"target": "https://example.com/path", "type": "domain-glob"}]}
+        )
         assert any("URL form" in error for error in compiled.errors)
 
 
 class TestPortsAndBinaries:
     def test_url_derived_port_joins_pin(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("DECEPTICON_OPENSHELL_ROE_PORTS", "443")
-        # A pathless default-port URL stays a host rule and contributes its
-        # explicit port to the pinned set; URLs with paths are parser-dead
-        # rules and refuse compilation instead.
+        # URLs collapse to their host scope and still contribute any explicit
+        # port to the pinned set.
         compiled = _compile({"in_scope": ["http://example.com:80"]})
-        endpoint = _roe_section(compiled)["endpoints"][0]
-        assert endpoint["host"] == "example.com"
-        assert endpoint["ports"] == [80, 443]
+        assert compiled.errors == ()
+        by_host = {ep["host"]: ep for ep in _roe_section(compiled)["endpoints"]}
+        assert set(by_host) == {"example.com", "**.example.com"}
+        assert all(ep["ports"] == [80, 443] for ep in by_host.values())
 
     def test_invalid_port_env_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("DECEPTICON_OPENSHELL_ROE_PORTS", "http")
@@ -208,7 +282,7 @@ class TestMixedScopeGrammar:
         assert compiled.errors == ()
         endpoints = compiled.policy["network_policies"]["roe_in_scope"]["endpoints"]
         hosts = {ep.get("host") for ep in endpoints}
-        assert hosts == {"example.com", None}
+        assert hosts == {"example.com", "**.example.com", None}
         cidr = next(ep for ep in endpoints if "allowed_ips" in ep)
         assert cidr["allowed_ips"] == ["10.10.0.0/24"]
         assert cidr["enforcement"] == "enforce"
@@ -227,6 +301,10 @@ class TestMixedScopeGrammar:
     "scope,excluded,witness",
     [
         ("a.example.com", "*.example.com", "a.example.com"),
+        ("example.com", "a.example.com", "a.example.com"),
+        ("example.com", "*.example.com", "a.example.com"),
+        ("example.com", "**.example.com", "a.example.com"),
+        ("**.example.com", "a.example.com", "a.example.com"),
         ("*.example.com", "api-*.example.com", "api-test.example.com"),
         ("*.example.com", "*.example.com", "one.example.com"),
         ("10.0.0.0/8", "10.1.0.0/16", "10.1.2.3"),
@@ -236,8 +314,6 @@ class TestMixedScopeGrammar:
     ],
 )
 def test_excluded_set_intersections_refuse(scope, excluded, witness):
-    from decepticon_core.types.roe import evaluate_target
-
     rules = MachineEnforcement.from_dict({"in_scope": [scope], "out_of_scope": [excluded]})
     assert not evaluate_target(witness, rules).allow
     assert compile_openshell_policy(rules).errors
@@ -246,6 +322,8 @@ def test_excluded_set_intersections_refuse(scope, excluded, witness):
 @pytest.mark.parametrize(
     "scope,excluded",
     [
+        ("example.com", "other.com"),
+        ("example.com", "*.other.com"),
         ("*.example.com", "*.other.com"),
         ("*.example.com", "*.deep.example.com"),
         ("10.0.0.0/16", "10.1.0.0/16"),

@@ -13,8 +13,11 @@ The CLI starts in Red. Creation asks for a name, in-scope targets and exclusions
 The launcher normalizes targets and shows the exact resulting scope for review.
 Passive discovery may offer suggestions; only operator-selected additions join
 the scope. It writes `plan/roe.json` with machine rules and a seven-day authorized
-window. Targets are network assets; host normalization does not enforce a URL
-path or port as a separate permission.
+window. A plain domain target authorizes its apex, every subdomain at any depth,
+and every path, query, fragment, credential and port on those hosts; URL targets
+collapse to their hostname. Explicit `*.base` globs remain single-label (not the
+apex or deeper labels), while `**.base` covers one or more subdomain labels and
+never the apex.
 
 Creation is the scope authorization input. There is no `.red-approved` marker,
 `/mode red approve` command or required Plan bundle. Saved scopes are not

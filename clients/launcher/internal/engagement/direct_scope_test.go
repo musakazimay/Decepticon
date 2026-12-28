@@ -62,7 +62,7 @@ func TestCreateDirectEngagement_MachineScopeFromCreationData(t *testing.T) {
 func TestDirectScopeSharedRustPreflightFixture(t *testing.T) {
 	raw, err := buildRoeDocument("work-123", scopeLists{
 		InScope:    []string{"example.test", "app.example.test"},
-		OutOfScope: []string{"admin.example.test"},
+		OutOfScope: []string{"admin.other.test"},
 	}, scopeOptions{}, time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))
 	if err != nil {
 		t.Fatal(err)

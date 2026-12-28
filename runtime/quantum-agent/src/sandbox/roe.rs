@@ -334,42 +334,62 @@ fn url_port(pattern: &str) -> Option<u16> {
     port.parse().ok()
 }
 
-fn network_scope_pattern(rule: &ScopeRule, deny: bool) -> Option<String> {
+fn network_scope_pattern(rule: &ScopeRule, _deny: bool) -> Option<String> {
     if !rule.pattern.to_ascii_lowercase().starts_with("http://")
         && !rule.pattern.to_ascii_lowercase().starts_with("https://")
     {
         return Some(rule.pattern.clone());
     }
+    let (_, after_scheme) = rule.pattern.split_once("://")?;
+    // Python's urlsplit rejects ``http:///path`` as having no hostname; the
+    // WHATWG parser Rust uses would otherwise treat ``path`` as the host.
+    if after_scheme.is_empty() || after_scheme.starts_with(['/', '?', '#']) {
+        return None;
+    }
     let parsed = Url::parse(&rule.pattern).ok()?;
     if rule.kind != "auto" && rule.kind != "host" {
         return None;
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    if !deny && (parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some()) {
-        return None;
-    }
-    let port = url_port(&rule.pattern);
-    let default_port = if parsed.scheme().eq_ignore_ascii_case("https") {
-        443
-    } else {
-        80
-    };
-    if !deny && port.is_some_and(|value| value != default_port) {
-        return None;
-    }
+    // URLs collapse to their hostname across every path, query, fragment,
+    // credential and port; they are never separate host-scoped permissions.
     parsed.host_str().map(str::to_string)
 }
 
 pub(crate) fn matches_domain_glob(pattern: &str, candidate: &str) -> bool {
-    let escaped = regex::escape(pattern)
-        .replace(r"\*", "[^.]+")
-        .replace(r"\?", "[^.]");
-    RegexBuilder::new(&format!("^(?:{escaped})$"))
+    let labels: Vec<&str> = pattern.split('.').collect();
+    let mut regex = String::new();
+    for (index, label) in labels.iter().enumerate() {
+        let last = index + 1 == labels.len();
+        if *label == "**" {
+            if last {
+                regex.push_str(r"[^.]+(?:\.[^.]+)*");
+            } else {
+                regex.push_str(r"(?:[^.]+\.)+");
+            }
+            continue;
+        }
+        let escaped = regex::escape(label)
+            .replace(r"\*", "[^.]+")
+            .replace(r"\?", "[^.]");
+        regex.push_str(&escaped);
+        if !last {
+            regex.push_str(r"\.");
+        }
+    }
+    RegexBuilder::new(&format!("^(?:{regex})$"))
         .case_insensitive(true)
         .build()
         .is_ok_and(|regex| regex.is_match(candidate))
+}
+
+fn label_pattern_matches(pattern: &str, label: &str) -> bool {
+    let regex = regex::escape(pattern)
+        .replace(r"\*", ".+")
+        .replace(r"\?", ".");
+    RegexBuilder::new(&format!("^(?:{regex})$"))
+        .case_insensitive(true)
+        .build()
+        .is_ok_and(|regex| regex.is_match(label))
 }
 
 fn covers(kind: &str, pattern: &str, host: &str) -> bool {
@@ -380,6 +400,11 @@ fn covers(kind: &str, pattern: &str, host: &str) -> bool {
             .zip(network(pattern))
             .is_some_and(|(ip, net)| net.contains(&ip)),
         "domain-glob" => matches_domain_glob(pattern.trim_end_matches('.'), &target),
+        "host" => {
+            let normalized = pattern.trim_end_matches('.').to_lowercase();
+            !normalized.is_empty()
+                && (target == normalized || target.ends_with(&format!(".{normalized}")))
+        }
         _ => pattern.trim_end_matches('.').eq_ignore_ascii_case(&target),
     }
 }
@@ -387,6 +412,163 @@ fn covers(kind: &str, pattern: &str, host: &str) -> bool {
 fn rule_covers_host(rule: &ScopeRule, host: &str, deny: bool) -> bool {
     rule.identity(deny)
         .is_some_and(|(kind, pattern)| covers(&kind, &pattern, host))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LabelSymbol {
+    Any,
+    Literal(String),
+    Pattern(String),
+}
+
+struct DomainNfa {
+    transitions: Vec<Vec<(LabelSymbol, usize)>>,
+    epsilon: Vec<Vec<usize>>,
+    accept: usize,
+}
+
+fn label_patterns_intersect(left: &str, right: &str) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let left_wild = left.contains(['*', '?']);
+    let right_wild = right.contains(['*', '?']);
+    if !left_wild {
+        return label_pattern_matches(right, left);
+    }
+    if !right_wild {
+        return label_pattern_matches(left, right);
+    }
+    // Two wildcard labels: unknown grammar refuses conservatively (fail-closed).
+    true
+}
+
+fn glob_nfa(pattern: &str) -> DomainNfa {
+    let mut transitions: Vec<Vec<(LabelSymbol, usize)>> = vec![Vec::new()];
+    let mut epsilon: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut current = 0usize;
+    for label in pattern.split('.') {
+        if label == "**" {
+            let loop_state = transitions.len();
+            transitions.push(Vec::new());
+            epsilon.push(Vec::new());
+            let after = transitions.len();
+            transitions.push(Vec::new());
+            epsilon.push(Vec::new());
+            transitions[current].push((LabelSymbol::Any, loop_state));
+            transitions[loop_state].push((LabelSymbol::Any, loop_state));
+            epsilon[loop_state].push(after);
+            current = after;
+        } else {
+            let next = transitions.len();
+            transitions.push(Vec::new());
+            epsilon.push(Vec::new());
+            transitions[current].push((LabelSymbol::Pattern(label.to_string()), next));
+            current = next;
+        }
+    }
+    DomainNfa {
+        transitions,
+        epsilon,
+        accept: current,
+    }
+}
+
+fn host_nfa(domain: &str) -> DomainNfa {
+    let labels: Vec<&str> = domain.split('.').collect();
+    let mut transitions: Vec<Vec<(LabelSymbol, usize)>> =
+        (0..=labels.len()).map(|_| Vec::new()).collect();
+    let epsilon: Vec<Vec<usize>> = (0..=labels.len()).map(|_| Vec::new()).collect();
+    // Arbitrary subdomain labels stay on state 0; the literal suffix walks
+    // forward to the accepting state.
+    transitions[0].push((LabelSymbol::Any, 0));
+    transitions[0].push((LabelSymbol::Literal(labels[0].to_string()), 1));
+    for (index, label) in labels.iter().enumerate().skip(1) {
+        transitions[index].push((LabelSymbol::Literal((*label).to_string()), index + 1));
+    }
+    DomainNfa {
+        transitions,
+        epsilon,
+        accept: labels.len(),
+    }
+}
+
+fn symbols_intersect(left: &LabelSymbol, right: &LabelSymbol) -> bool {
+    match (left, right) {
+        (LabelSymbol::Any, LabelSymbol::Any) => true,
+        (LabelSymbol::Any, LabelSymbol::Literal(value))
+        | (LabelSymbol::Any, LabelSymbol::Pattern(value))
+        | (LabelSymbol::Literal(value), LabelSymbol::Any)
+        | (LabelSymbol::Pattern(value), LabelSymbol::Any) => !value.is_empty(),
+        (LabelSymbol::Literal(left), LabelSymbol::Literal(right)) => left == right,
+        (LabelSymbol::Literal(left), LabelSymbol::Pattern(right))
+        | (LabelSymbol::Pattern(right), LabelSymbol::Literal(left)) => {
+            label_pattern_matches(right, left)
+        }
+        (LabelSymbol::Pattern(left), LabelSymbol::Pattern(right)) => {
+            label_patterns_intersect(left, right)
+        }
+    }
+}
+
+fn epsilon_closures(nfa: &DomainNfa) -> Vec<Vec<usize>> {
+    let mut result = Vec::with_capacity(nfa.transitions.len());
+    for start in 0..nfa.transitions.len() {
+        let mut seen = vec![false; nfa.transitions.len()];
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(state) = stack.pop() {
+            for &next in &nfa.epsilon[state] {
+                if !seen[next] {
+                    seen[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        result.push(
+            seen.iter()
+                .enumerate()
+                .filter_map(|(state, &reached)| reached.then_some(state))
+                .collect(),
+        );
+    }
+    result
+}
+
+fn domain_languages_intersect(left: &DomainNfa, right: &DomainNfa) -> bool {
+    let left_closures = epsilon_closures(left);
+    let right_closures = epsilon_closures(right);
+    let mut visited = vec![vec![false; right.transitions.len()]; left.transitions.len()];
+    let mut stack = Vec::new();
+    for &left_state in &left_closures[0] {
+        for &right_state in &right_closures[0] {
+            if !visited[left_state][right_state] {
+                visited[left_state][right_state] = true;
+                stack.push((left_state, right_state));
+            }
+        }
+    }
+    while let Some((left_state, right_state)) = stack.pop() {
+        if left_state == left.accept && right_state == right.accept {
+            return true;
+        }
+        for (left_symbol, left_next) in &left.transitions[left_state] {
+            for (right_symbol, right_next) in &right.transitions[right_state] {
+                if !symbols_intersect(left_symbol, right_symbol) {
+                    continue;
+                }
+                for &next_left in &left_closures[*left_next] {
+                    for &next_right in &right_closures[*right_next] {
+                        if !visited[next_left][next_right] {
+                            visited[next_left][next_right] = true;
+                            stack.push((next_left, next_right));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn intersects(allow: &(String, String), deny: &(String, String)) -> bool {
@@ -410,7 +592,11 @@ fn intersects(allow: &(String, String), deny: &(String, String)) -> bool {
         return IpAddr::from_str(dp).is_ok_and(|ip| a.contains(&ip));
     }
     if ak == "host" {
-        return covers(dk, dp, ap);
+        return match dk.as_str() {
+            "host" => domain_languages_intersect(&host_nfa(ap), &host_nfa(dp)),
+            "domain-glob" => domain_languages_intersect(&host_nfa(ap), &glob_nfa(dp)),
+            _ => covers(dk, dp, ap),
+        };
     }
     if ak == "domain-glob" {
         if dk == "ip" || dk == "cidr" {
@@ -422,18 +608,11 @@ fn intersects(allow: &(String, String), deny: &(String, String)) -> bool {
             return ap.chars().all(|ch| alphabet.contains(ch));
         }
         if dk == "host" {
-            return covers(ak, ap, dp);
+            return domain_languages_intersect(&host_nfa(dp), &glob_nfa(ap));
         }
-        let allowed: Vec<_> = ap.split('.').collect();
-        let denied: Vec<_> = dp.split('.').collect();
-        if allowed.len() != denied.len() {
-            return false;
+        if dk == "domain-glob" {
+            return domain_languages_intersect(&glob_nfa(ap), &glob_nfa(dp));
         }
-        return !denied[0].is_empty()
-            && denied[1..]
-                .iter()
-                .zip(&allowed[1..])
-                .all(|(pattern, host)| matches_domain_glob(pattern, host));
     }
     true
 }
@@ -546,10 +725,12 @@ pub fn compile_openshell_policy(machine: &Value, options: &PolicyOptions) -> Com
         }
     }
     let ports = ports.into_iter().collect::<Vec<_>>();
-    let mut endpoints = Vec::new();
+    let mut host_endpoints = Vec::new();
+    let mut cidr_endpoints = Vec::new();
+    let mut seen_hosts = BTreeSet::new();
     for rule in &rules.in_scope {
         let Some(pattern) = network_scope_pattern(rule, false) else {
-            errors.push(format!("in_scope '{}': URL form cannot become a network rule (non-default port, credentials, path/query/fragment)", rule.pattern));
+            errors.push(format!("in_scope '{}': URL form cannot become a network rule (malformed URL, missing hostname, invalid port, or non-host rule type)", rule.pattern));
             continue;
         };
         let kind = if pattern == rule.pattern {
@@ -558,24 +739,65 @@ pub fn compile_openshell_policy(machine: &Value, options: &PolicyOptions) -> Com
             "host"
         };
         match kind {
-            "host" | "domain-glob" => {
-                if kind == "domain-glob"
-                    && (!pattern.starts_with("*.") || pattern[2..].contains(['*', '?']))
-                {
-                    errors.push(format!("in_scope glob '{pattern}': only leading single-label '*.base' wildcards are kernel-proven; enumerate hosts or use '*.base'"));
+            "host" => {
+                let normalized = pattern.trim_end_matches('.').to_lowercase();
+                if normalized.contains(['*', '?']) {
+                    errors.push(format!(
+                        "in_scope host '{pattern}': wildcard characters require a domain-glob rule"
+                    ));
                     continue;
                 }
-                endpoints.push(json!({
-                    "host":pattern.trim_end_matches('.').to_lowercase(),
-                    "ports":ports,"protocol":"rest","enforcement":"enforce","access":"full"
-                }));
+                if !normalized.contains('.') {
+                    errors.push(format!("in_scope host '{pattern}': single-label hosts have no kernel-proven subdomain wildcard; provide a fully qualified domain"));
+                    continue;
+                }
+                // A plain host authorizes the apex and every subdomain.
+                // OpenShell's ``**.base`` consumes one or more labels and
+                // never the apex, so emit both endpoints.
+                for host in [normalized.clone(), format!("**.{normalized}")] {
+                    if seen_hosts.insert(host.clone()) {
+                        host_endpoints.push(json!({
+                            "host":host,
+                            "ports":ports,"protocol":"rest","enforcement":"enforce","access":"full"
+                        }));
+                    }
+                }
             }
-            "cidr" | "ip" => endpoints.push(json!({
+            "domain-glob" => {
+                let normalized = pattern.trim_end_matches('.').to_lowercase();
+                let recursive = normalized.starts_with("**.");
+                let single_label = normalized.starts_with("*.");
+                let base = if recursive {
+                    &normalized[3..]
+                } else if single_label {
+                    &normalized[2..]
+                } else {
+                    ""
+                };
+                if recursive && !base.is_empty() && !base.contains('.') {
+                    errors.push(format!("in_scope glob '{pattern}': recursive '**.base' requires a multi-label base domain; TLD wildcards are not kernel-proven"));
+                    continue;
+                }
+                if !((recursive || single_label) && !base.is_empty() && !base.contains(['*', '?']))
+                {
+                    errors.push(format!("in_scope glob '{pattern}': only leading '*.base' or recursive '**.base' wildcards are kernel-proven; enumerate hosts or use '*.base'/'**.base'"));
+                    continue;
+                }
+                if seen_hosts.insert(normalized.clone()) {
+                    host_endpoints.push(json!({
+                        "host":normalized,
+                        "ports":ports,"protocol":"rest","enforcement":"enforce","access":"full"
+                    }));
+                }
+            }
+            "cidr" | "ip" => cidr_endpoints.push(json!({
                 "ports":ports,"allowed_ips":[pattern],"enforcement":"enforce","access":"full"
             })),
             other => errors.push(format!("in_scope '{pattern}': unknown rule kind '{other}'")),
         }
     }
+    let mut endpoints = host_endpoints;
+    endpoints.extend(cidr_endpoints);
     if !errors.is_empty() {
         return CompiledRoePolicy {
             policy: json!({}),
@@ -807,6 +1029,147 @@ mod tests {
         assert_ne!(
             sandbox_name("/tmp/native-policy", &policy.canonical_hash, &approval).unwrap(),
             sandbox_name("/tmp/native-policy", old_hash, &approval).unwrap()
+        );
+    }
+
+    #[test]
+    fn plain_host_emits_apex_and_recursive_subdomain_endpoints() {
+        let options = PolicyOptions::from_values(&HashMap::new()).expect("options");
+        let compiled = compile_openshell_policy(
+            &json!({"in_scope": ["Example.com", "*.staging.example.com"]}),
+            &options,
+        );
+        assert!(compiled.errors.is_empty(), "{:?}", compiled.errors);
+        let hosts: Vec<_> = compiled.policy["network_policies"]["roe_in_scope"]["endpoints"]
+            .as_array()
+            .expect("endpoints")
+            .iter()
+            .filter_map(|endpoint| endpoint["host"].as_str())
+            .collect();
+        assert_eq!(
+            hosts,
+            vec!["**.example.com", "*.staging.example.com", "example.com"]
+        );
+    }
+
+    #[test]
+    fn recursive_glob_compiles_and_single_label_base_refuses() {
+        let options = PolicyOptions::from_values(&HashMap::new()).expect("options");
+        let compiled = compile_openshell_policy(&json!({"in_scope": ["**.example.com"]}), &options);
+        assert!(compiled.errors.is_empty(), "{:?}", compiled.errors);
+        let hosts: Vec<_> = compiled.policy["network_policies"]["roe_in_scope"]["endpoints"]
+            .as_array()
+            .expect("endpoints")
+            .iter()
+            .filter_map(|endpoint| endpoint["host"].as_str())
+            .collect();
+        assert_eq!(hosts, vec!["**.example.com"]);
+
+        let refused = compile_openshell_policy(&json!({"in_scope": ["**.internal"]}), &options);
+        assert!(
+            refused
+                .errors
+                .iter()
+                .any(|error| error.contains("multi-label base"))
+        );
+        let single_host = compile_openshell_policy(&json!({"in_scope": ["src"]}), &options);
+        assert!(
+            single_host
+                .errors
+                .iter()
+                .any(|error| error.contains("single-label hosts"))
+        );
+        let wildcard_host = compile_openshell_policy(
+            &json!({"in_scope": [{"target": "*.example.com", "type": "host"}]}),
+            &options,
+        );
+        assert!(
+            wildcard_host
+                .errors
+                .iter()
+                .any(|error| error.contains("domain-glob rule"))
+        );
+    }
+
+    #[test]
+    fn url_path_port_and_credentials_collapse_to_host_scope_with_port_pin() {
+        let mut env = HashMap::new();
+        env.insert(
+            "DECEPTICON_OPENSHELL_ROE_PORTS".to_string(),
+            "443".to_string(),
+        );
+        let options = PolicyOptions::from_values(&env).expect("options");
+        let compiled = compile_openshell_policy(
+            &json!({"in_scope": ["http://user:pass@example.com:9443/path?x=1#frag"]}),
+            &options,
+        );
+        assert!(compiled.errors.is_empty(), "{:?}", compiled.errors);
+        let endpoints = compiled.policy["network_policies"]["roe_in_scope"]["endpoints"]
+            .as_array()
+            .expect("endpoints");
+        let hosts: Vec<_> = endpoints
+            .iter()
+            .filter_map(|endpoint| endpoint["host"].as_str())
+            .collect();
+        assert_eq!(hosts, vec!["**.example.com", "example.com"]);
+        for endpoint in endpoints {
+            assert_eq!(endpoint["ports"], json!([443, 9443]));
+        }
+    }
+
+    #[test]
+    fn host_subdomain_overlap_with_exclusion_fails_closed() {
+        let options = PolicyOptions::from_values(&HashMap::new()).expect("options");
+        for machine in [
+            json!({"in_scope": ["example.com"], "out_of_scope": ["web.example.com"]}),
+            json!({"in_scope": ["example.com"], "out_of_scope": ["*.example.com"]}),
+            json!({"in_scope": ["**.example.com"], "out_of_scope": ["a.example.com"]}),
+            json!({"in_scope": ["example.com"], "out_of_scope": ["https://example.com/admin"]}),
+        ] {
+            let compiled = compile_openshell_policy(&machine, &options);
+            assert!(
+                compiled
+                    .errors
+                    .iter()
+                    .any(|error| error.contains("out_of_scope")),
+                "{machine}: {:?}",
+                compiled.errors
+            );
+        }
+        let disjoint = compile_openshell_policy(
+            &json!({"in_scope": ["example.com"], "out_of_scope": ["*.other.com"]}),
+            &options,
+        );
+        assert!(disjoint.errors.is_empty(), "{:?}", disjoint.errors);
+    }
+
+    #[test]
+    fn malformed_url_rules_refuse_compilation() {
+        let options = PolicyOptions::from_values(&HashMap::new()).expect("options");
+        for target in ["http:///path", "http://example.com:notaport/path"] {
+            let compiled = compile_openshell_policy(&json!({"in_scope": [target]}), &options);
+            assert!(
+                compiled
+                    .errors
+                    .iter()
+                    .any(|error| error.contains("URL form")),
+                "{target}: {:?}",
+                compiled.errors
+            );
+        }
+    }
+
+    #[test]
+    fn forbidden_host_covers_osint_subdomains() {
+        let options = PolicyOptions::from_values(&HashMap::new()).expect("options");
+        let compiled = compile_openshell_policy(
+            &json!({"in_scope": ["example.com"], "forbidden_destinations": ["duckduckgo.com"]}),
+            &options,
+        );
+        assert!(compiled.errors.is_empty(), "{:?}", compiled.errors);
+        assert_eq!(
+            compiled.policy["network_policies"]["osint_allowance"]["endpoints"],
+            json!([])
         );
     }
 

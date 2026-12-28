@@ -126,6 +126,20 @@ def test_generated_rules_enforce_scope() -> None:
     assert evaluate_target("evil.com", rules).allow is False
 
 
+def test_generated_host_rule_authorizes_apex_and_all_subdomains() -> None:
+    rules = _rules(["elice.io"])
+    assert evaluate_target("elice.io", rules).allow is True
+    assert evaluate_target("app.elice.io", rules).allow is True
+    assert evaluate_target("deep.api.elice.io", rules).allow is True
+    assert evaluate_target("elice.io.evil.test", rules).allow is False
+
+
+def test_generated_url_target_authorizes_whole_host() -> None:
+    rules = _rules(["https://elice.io/admin?x=1"])
+    assert evaluate_target("elice.io", rules).allow is True
+    assert evaluate_target("api.elice.io", rules).allow is True
+
+
 @pytest.mark.parametrize("case", _VECTORS["cases"], ids=lambda case: case["name"])
 def test_golden_vectors(case: dict) -> None:
     """The shared vectors pin the builder and the Go launcher to one contract."""

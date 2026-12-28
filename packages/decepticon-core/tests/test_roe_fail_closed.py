@@ -62,7 +62,8 @@ def test_explicit_rules_derive_configured() -> None:
     rules = MachineEnforcement(in_scope=(ScopeRule(pattern="example.com"),))
     assert rules.configured is True
     assert evaluate_target("example.com", rules).allow
-    assert not evaluate_target("other.example.com", rules).allow
+    assert evaluate_target("other.example.com", rules).allow
+    assert not evaluate_target("example.com.evil.test", rules).allow
 
 
 def test_explicit_configured_true_still_requires_allowlist() -> None:

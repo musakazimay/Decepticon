@@ -46,9 +46,22 @@ nulls, arrays and objects are rejected, not coerced into authorization.
 Operator validation refuses such a document before provisioning; an existing
 invalid document loads as unconfigured and cannot admit a sandbox.
 
-Scope lists accept strings or `{ "target": "...", "type": "..." }` objects. `*`
-matches one DNS label, not the apex or deeper descendants. Endpoint ports are
-pinned by `DECEPTICON_OPENSHELL_ROE_PORTS`; binaries by
+Scope lists accept strings or `{ "target": "...", "type": "..." }` objects.
+A plain host/domain target authorizes its apex, every subdomain at any depth,
+and every URL path, query, fragment, credential and port on those hosts. An
+HTTP(S) URL target collapses to its hostname; malformed URLs, missing
+hostnames and invalid ports are compile errors. The compiler emits both the
+apex host endpoint and the recursive `**.domain` endpoint, matching OpenShell's
+host matcher semantics. Explicit `*.base` globs still match exactly one label
+and never the apex; explicit `**.base` globs match one or more labels and never
+the apex. Single-label host rules and single-label-base recursive globs fail
+closed because they have no kernel-proven wildcard form.
+
+An `out_of_scope` host or URL likewise reduces to its hostname and prohibits
+that host and its subdomains. Any overlap with an in-scope host, glob or CIDR
+(including a subdomain exclusion inside an authorized domain) is a compile
+error. Endpoint ports are pinned by `DECEPTICON_OPENSHELL_ROE_PORTS` (plus any
+explicit port on an in-scope URL); binaries by
 `DECEPTICON_OPENSHELL_ROE_BINARIES` (default: any binary).
 
 Window entries accept `{ "start": "<ISO datetime>", "end": "<ISO datetime>" }`
@@ -131,8 +144,8 @@ policy.
 ```json
 {
   "machine_enforcement": {
-    "in_scope": ["*.example.test", "192.0.2.0/24"],
-    "out_of_scope": ["billing.example.test"],
+    "in_scope": ["example.test", "192.0.2.0/24"],
+    "out_of_scope": ["billing.other.test"],
     "authorized_windows": [
       {"start": "2026-11-12T00:00:00Z", "end": "2026-11-12T09:00:00Z"}
     ]

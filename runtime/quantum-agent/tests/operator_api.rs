@@ -227,7 +227,7 @@ async fn roe_preflight_reconciles_direct_and_reviewed_documents() {
         result["in_scope"],
         json!(["example.test", "app.example.test"])
     );
-    assert_eq!(result["out_of_scope"], json!(["admin.example.test"]));
+    assert_eq!(result["out_of_scope"], json!(["admin.other.test"]));
     assert_eq!(result["policy_sha256"].as_str().unwrap().len(), 64);
 
     let mut reviewed = direct.clone();
@@ -241,7 +241,7 @@ async fn roe_preflight_reconciles_direct_and_reviewed_documents() {
         {"target":"example.test","type":"domain"},
         {"target":"https://app.example.test/path","type":"application"}
     ]);
-    reviewed["out_of_scope"] = json!([{"target":"admin.example.test","type":"domain"}]);
+    reviewed["out_of_scope"] = json!([{"target":"admin.other.test","type":"domain"}]);
     let response = client.post(&url).json(&reviewed).send().await.unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     assert_eq!(
@@ -274,7 +274,7 @@ async fn roe_preflight_reconciles_direct_and_reviewed_documents() {
     invalid.push(("unenforced field", unsupported));
     let mut object_rule = direct.clone();
     object_rule["machine_enforcement"]["out_of_scope"] =
-        json!([{"target":"admin.example.test","type":"unknown"}]);
+        json!([{"target":"admin.other.test","type":"unknown"}]);
     invalid.push(("ambiguous machine rule kind", object_rule));
     let mut mismatch = reviewed.clone();
     mismatch["machine_enforcement"]["in_scope"] = json!(["example.test", "other.example.test"]);
